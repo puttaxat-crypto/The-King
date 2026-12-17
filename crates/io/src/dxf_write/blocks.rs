@@ -131,6 +131,19 @@ pub(crate) fn table_block_entities(d: &Drawing, t: &Table, layer: &str) -> Vec<E
         }
     }
     out.extend(texts);
+    // Cell blocks (Visual LISP `SetBlockTableRecordId`) as references in the table's block.
+    for bl in &g.blocks {
+        out.push(Entity {
+            handle: Handle(0),
+            common: c.clone(),
+            kind: EntityKind::Insert(cadcraft_doc::Insert {
+                block: bl.name.clone(),
+                insert: bl.at.to3(0.0),
+                scale: Vec3::new(bl.scale, bl.scale, bl.scale),
+                ..Default::default()
+            }),
+        });
+    }
     out
 }
 

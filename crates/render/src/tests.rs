@@ -4085,3 +4085,47 @@ fn leader_line_colour_override_colours_the_line_and_arrowhead() {
     let by_block = serde_json::to_value(Color::ByBlock).unwrap();
     assert_eq!(colours(&leader_drawing(serde_json::json!({ "dimLineColor": by_block }))).0, plain, "ByBlock: the leader's own colour");
 }
+
+/// A block put in a table cell (Visual LISP `SetBlockTableRecordId`) is drawn in the cell: fitted
+/// inside the margins at scale 0, at its own scale otherwise, placed by the cell's alignment.
+#[test]
+fn table_cell_blocks_are_drawn_in_their_cells() {
+    let mut d = Drawing::new_metric();
+    let mut b = cadcraft_doc::Block::new("SK");
+    b.entities.push(cadcraft_doc::Entity::new(
+        Handle(1),
+        EntityKind::Line(cadcraft_doc::Line { a: Vec3::new(-40.0, -10.0, 0.0), b: Vec3::new(40.0, 10.0, 0.0) }),
+    ));
+    d.blocks.insert("SK".into(), std::sync::Arc::new(b));
+    let mut cells = vec![vec![cadcraft_doc::TableCell::default(); 2]; 2];
+    cells[1][1].block = Some(cadcraft_doc::CellBlock { name: "SK".into(), scale: 0.0 });
+    cells[1][1].align = Some(5);
+    cells[0][1].block = Some(cadcraft_doc::CellBlock { name: "SK".into(), scale: 2.0 });
+    cells[0][1].align = Some(5);
+    cells[0][0].block = Some(cadcraft_doc::CellBlock { name: "MISSING".into(), scale: 1.0 });
+    let t = cadcraft_doc::Table {
+        insert: Vec3::new(100.0, 500.0, 0.0),
+        col_widths: vec![300.0, 1000.0],
+        row_heights: vec![400.0, 400.0],
+        cells,
+        ..Default::default()
+    };
+    let g = crate::table_geometry(&d, &t);
+    assert_eq!(g.blocks.len(), 2, "{:?}", g.blocks);
+    // Cell (1,1): x 400..1400, y 100..-300 (the insert is at y 500): centre (900, -100).
+    let fit = g.blocks.iter().find(|b| b.row == 1).unwrap();
+    assert!(fit.scale > 1.0 && fit.scale * 20.0 <= 400.0 + 1e-9 && fit.scale * 80.0 <= 1000.0 + 1e-9, "{}", fit.scale);
+    assert!((fit.at.x - 900.0).abs() < 1e-6 && (fit.at.y + 100.0).abs() < 1e-6, "{:?}", fit.at);
+    let own = g.blocks.iter().find(|b| b.row == 0).unwrap();
+    assert_eq!(own.scale, 2.0);
+    assert!((own.at.x - 900.0).abs() < 1e-6 && (own.at.y - 300.0).abs() < 1e-6, "{:?}", own.at);
+    // And the display list has the block's line in the fitted cell.
+    let tbl = cadcraft_doc::Entity::new(Handle(9), EntityKind::Table(t));
+    d.add(&Space::Model, tbl.common.clone(), tbl.kind.clone()).unwrap();
+    let list = build(&d, &Space::Model, &Options::default());
+    let inside = list.prims.iter().any(|p| {
+        let pts = list.points(p);
+        pts.len() == 2 && pts.iter().all(|q| q.x > 400.0 && q.x < 1400.0 && q.y < 100.0 && q.y > -300.0) && (pts[0].y - pts[1].y).abs() > 1.0
+    });
+    assert!(inside, "no block line inside the table cells");
+}

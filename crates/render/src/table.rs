@@ -45,12 +45,25 @@ pub struct TableText {
     pub text: String,
 }
 
+/// A block shown in a cell (Visual LISP `SetBlockTableRecordId`): a reference to it at `at`,
+/// scaled by `scale`, placed at the cell's alignment inside its margins.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TableBlock {
+    pub row: usize,
+    pub col: usize,
+    pub name: String,
+    /// The reference's insertion point.
+    pub at: Vec2,
+    pub scale: f64,
+}
+
 /// Everything a table draws, in world coordinates.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TableGeom {
     pub fills: Vec<TableFill>,
     pub lines: Vec<TableLine>,
     pub texts: Vec<TableText>,
+    pub blocks: Vec<TableBlock>,
 }
 
 /// Which cells are covered by a merge (and so not drawn on their own).
@@ -155,9 +168,13 @@ pub fn table_geometry(d: &Drawing, t: &Table) -> TableGeom {
         for tx in &mut pg.texts {
             tx.row = p.rows.get(tx.row).copied().unwrap_or(tx.row);
         }
+        for bl in &mut pg.blocks {
+            bl.row = p.rows.get(bl.row).copied().unwrap_or(bl.row);
+        }
         g.fills.extend(pg.fills);
         g.lines.extend(pg.lines);
         g.texts.extend(pg.texts);
+        g.blocks.extend(pg.blocks);
     }
     g
 }
@@ -381,6 +398,52 @@ fn layout(d: &Drawing, t: &Table) -> TableGeom {
             text: cell.text.clone(),
         });
     }
+    // Blocks in cells: scaled (0: to fit inside the margins) and placed by the cell's alignment.
+    for a in &anchors {
+        let Some(cb) = t.cells.get(a.row).and_then(|row| row.get(a.col)).and_then(|c| c.block.as_ref().map(|b| (c, b))) else { continue };
+        let (cell, cb) = cb;
+        let Some(cs) = styles.get(a.style) else { continue };
+        if d.block(&cb.name).is_none() {
+            continue;
+        }
+        let probe = cadcraft_doc::Entity::new(
+            cadcraft_doc::Handle(0),
+            cadcraft_doc::EntityKind::Insert(cadcraft_doc::Insert { block: cb.name.clone(), ..Default::default() }),
+        );
+        let bb = cadcraft_doc::entity_bounds(d, &probe, 0);
+        if bb.is_empty() || !bb.min.x.is_finite() || !bb.max.x.is_finite() || !bb.min.y.is_finite() || !bb.max.y.is_finite() {
+            continue;
+        }
+        let (x0, x1, y0, y1) = (x_at(a.col), x_at(a.col + a.cols), y_at(a.row), y_at(a.row + a.rows));
+        let (iw, ih) = ((x1 - x0 - 2.0 * cs.margin_h).max(0.0), (y1 - y0 - 2.0 * cs.margin_v).max(0.0));
+        let (bw, bh) = (bb.width(), bb.height());
+        let scale = if cb.scale.is_finite() && cb.scale > 0.0 {
+            cb.scale
+        } else {
+            let fx = if bw > 0.0 { iw / bw } else { f64::INFINITY };
+            let fy = if bh > 0.0 { ih / bh } else { f64::INFINITY };
+            let f = fx.min(fy);
+            if f.is_finite() && f > 0.0 { f } else { 1.0 }
+        };
+        let attach = cell.align.unwrap_or(cs.align).clamp(1, 9);
+        // The block's box, scaled, placed in the cell (x right, y down from the table's corner).
+        let (sw, sh) = (bw * scale, bh * scale);
+        let left = match (attach - 1) % 3 {
+            0 => x0 + cs.margin_h,
+            1 => (x0 + x1 - sw) / 2.0,
+            _ => x1 - cs.margin_h - sw,
+        };
+        let top = match (attach - 1) / 3 {
+            0 => y0 + cs.margin_v,
+            1 => (y0 + y1 - sh) / 2.0,
+            _ => y1 - cs.margin_v - sh,
+        };
+        // The box's bottom left corner in the world, less the scaled box minimum: the insertion.
+        let at = p(left, top + sh) - bb.min * scale;
+        if at.x.is_finite() && at.y.is_finite() {
+            g.blocks.push(TableBlock { row: a.row, col: a.col, name: cb.name.clone(), at, scale });
+        }
+    }
     g
 }
 
@@ -415,7 +478,7 @@ pub fn layout_table_text(d: &Drawing, tx: &TableText) -> cadcraft_fonts::MTextLa
 }
 
 /// Draw a table into the display list.
-pub(crate) fn draw(b: &mut Builder, ctx: &Ctx, t: &Table, rgb: Ink, lw: f32) {
+pub(crate) fn draw(b: &mut Builder, ctx: &Ctx, e: &cadcraft_doc::Entity, t: &Table, rgb: Ink, lw: f32, own: u8) {
     let g = table_geometry(ctx.d, t);
     if b.opts.fill {
         for f in &g.fills {
@@ -430,6 +493,17 @@ pub(crate) fn draw(b: &mut Builder, ctx: &Ctx, t: &Table, rgb: Ink, lw: f32) {
             Lineweight::ByBlock | Lineweight::ByLayer => lw,
         };
         b.polyline(ctx, style_ink(l.color, rgb), w, &[l.a, l.b]);
+    }
+    // Cell blocks draw as references to them, with the table's properties for ByBlock.
+    for bl in &g.blocks {
+        let ins = cadcraft_doc::Insert {
+            block: bl.name.clone(),
+            insert: bl.at.to3(t.insert.z),
+            scale: cadcraft_geom::Vec3::new(bl.scale, bl.scale, bl.scale),
+            ..Default::default()
+        };
+        let re = cadcraft_doc::Entity { handle: e.handle, common: e.common.clone(), kind: cadcraft_doc::EntityKind::Insert(ins.clone()) };
+        crate::blocks::insert(b, ctx, &re, &ins, rgb, own);
     }
     if !b.opts.text {
         return;

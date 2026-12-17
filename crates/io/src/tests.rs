@@ -5960,3 +5960,25 @@ fn duplicate_handles_keep_the_first_non_empty_xdata() {
     // Both cases come up, many times over.
     assert!(own > 100 && given > 100, "{own} {given}");
 }
+
+/// Blocks and alignments of table cells (Visual LISP) survive DXF, and the table's own block
+/// carries a reference to the cell block for readers that only draw that block.
+#[test]
+fn table_cell_blocks_and_alignments_roundtrip() {
+    let mut d = Drawing::new_metric();
+    let mut b = cadcraft_doc::Block::new("ABUT_SK_A1_25");
+    b.entities.push(Entity::new(Handle(0), EntityKind::Line(Line { a: Vec3::new(0.0, 0.0, 0.0), b: Vec3::new(80.0, 0.0, 0.0) })));
+    d.blocks.insert("ABUT_SK_A1_25".into(), std::sync::Arc::new(b));
+    let mut t = table_sample();
+    t.cells[3][1].text.clear();
+    t.cells[3][1].block = Some(cadcraft_doc::CellBlock { name: "ABUT_SK_A1_25".into(), scale: 0.004 });
+    t.cells[3][1].align = Some(5);
+    let ents = crate::dxf_write::table_block_entities(&d, &t, "0");
+    assert!(ents.iter().any(|e| matches!(&e.kind, EntityKind::Insert(i) if i.block == "ABUT_SK_A1_25" && (i.scale.x - 0.004).abs() < 1e-12)));
+    d.add(&Space::Model, Common::default(), EntityKind::Table(t)).unwrap();
+    let back = roundtrip(&d);
+    let got = back.model.iter().find_map(|e| if let EntityKind::Table(t) = &e.kind { Some(t.clone()) } else { None }).unwrap();
+    assert_eq!(got.cells[3][1].block, Some(cadcraft_doc::CellBlock { name: "ABUT_SK_A1_25".into(), scale: 0.004 }));
+    assert_eq!(got.cells[3][1].align, Some(5));
+    assert!(back.block("ABUT_SK_A1_25").is_some());
+}

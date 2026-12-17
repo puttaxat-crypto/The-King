@@ -66,6 +66,8 @@ pub enum Frame {
     ForeachList {
         var: Sym,
         body: Value,
+        /// `vlax-for`: the value is an ActiveX collection.
+        vla: bool,
     },
     Foreach {
         var: Sym,
@@ -121,6 +123,7 @@ pub enum Special {
     While,
     Repeat,
     Foreach,
+    VlaxFor,
     Progn,
     And,
     Or,
@@ -428,7 +431,8 @@ impl Machine {
                 self.repeat(i64::from(n), body, Value::Nil);
             }
             Frame::Repeat { left, body } => self.repeat(left, body, v),
-            Frame::ForeachList { var, body } => {
+            Frame::ForeachList { var, body, vla } => {
+                let v = if vla { super::vla::collection(ctx, &v)? } else { v };
                 if !v.is_list() {
                     return Err(LispError::bad_arg("listp", &v));
                 }
@@ -637,7 +641,12 @@ impl Machine {
             }
             Special::Foreach => {
                 let Value::Sym(var) = args.car() else { return Err(LispError::bad_arg("symbolp", &args.car())) };
-                self.stack.push(Frame::ForeachList { var, body: args.cdr().cdr() });
+                self.stack.push(Frame::ForeachList { var, body: args.cdr().cdr(), vla: false });
+                self.state = State::Eval(args.cdr().car());
+            }
+            Special::VlaxFor => {
+                let Value::Sym(var) = args.car() else { return Err(LispError::bad_arg("symbolp", &args.car())) };
+                self.stack.push(Frame::ForeachList { var, body: args.cdr().cdr(), vla: true });
                 self.state = State::Eval(args.cdr().car());
             }
             Special::Progn => self.progn(args, Value::Nil),

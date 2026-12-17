@@ -39,6 +39,14 @@ pub(super) fn edit_text_at(app: &mut CadApp, p: Vec2) -> bool {
         })
     });
     if is_text != Some(true) {
+        // A table: edit the cell under the cursor (TABLEDIT), as a double-click does in AutoCAD.
+        if table_at(app, p) {
+            app.start("tabledit");
+            if let Err(e) = app.session.input(Input::Point(p)) {
+                app.session.echo(e.to_string());
+            }
+            return true;
+        }
         return false;
     }
     app.start("textedit");
@@ -46,6 +54,22 @@ pub(super) fn edit_text_at(app: &mut CadApp, p: Vec2) -> bool {
         app.session.echo(e.to_string());
     }
     true
+}
+
+/// A table in the current space covers world point `p`.
+fn table_at(app: &CadApp, p: Vec2) -> bool {
+    use cadcraft_engine::doc::EntityKind;
+    let Ok(st) = app.session.state() else { return false };
+    let space = st.edit_space();
+    let Some(store) = st.doc.space(&space) else { return false };
+    store.iter().any(|e| match &e.kind {
+        EntityKind::Table(t) => {
+            let w: f64 = t.col_widths.iter().sum();
+            let h: f64 = t.row_heights.iter().sum();
+            p.x >= t.insert.x && p.x <= t.insert.x + w && p.y <= t.insert.y && p.y >= t.insert.y - h
+        }
+        _ => false,
+    })
 }
 
 /// The hatch under world point `w` within the pick aperture (PICKBOX × 1.5 pixels at `scale`

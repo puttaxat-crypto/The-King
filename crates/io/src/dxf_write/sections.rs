@@ -1313,6 +1313,9 @@ pub(super) fn tags_kept_for(
     if let Some(chunks) = dxf_ext::anno_chunks(d, contexts) {
         xrecords.push((dxf_ext::ANNOTATION_KEY, w.h(), chunks));
     }
+    if let Some(chunks) = dxf_ext::ldata_chunks(&d.header.str(dxf_ext::LDATA_KEY, "")) {
+        xrecords.push((dxf_ext::LDATA_KEY, w.h(), chunks));
+    }
     // The annotation scale list: the ACAD_SCALELIST dictionary of SCALE objects.
     let scale_dict = w.h();
     // Only a drawing that holds WIPEOUTFRAME (set, or read from a file) gets the object. The DXF

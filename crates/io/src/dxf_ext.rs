@@ -33,6 +33,8 @@ pub(crate) const ANNOTATION_KEY: &str = "CADCRAFT_ANNOTATION";
 pub(crate) const PLOT_STYLE_NAMES_KEY: &str = "ACAD_PLOTSTYLENAME";
 /// Named-object-dictionary key of the XRECORD holding the drawing's next entity handle (hex).
 pub(crate) const HANDSEED_KEY: &str = "CADCRAFT_HANDSEED";
+/// LISP data that routines keep in the drawing (`vlax-ldata-put`), as text.
+pub(crate) const LDATA_KEY: &str = "CADCRAFT_LDATA";
 /// Named-object-dictionary key of the XRECORD holding the current multileader style.
 pub(crate) const MLEADER_STYLE_KEY: &str = "CADCRAFT_MLEADERSTYLE";
 /// Named-object-dictionary key of the XRECORD holding model space's current UCS name ($UCSNAME,
@@ -927,6 +929,19 @@ pub(crate) fn constraint_chunks(constraints: &[Constraint], parametric: &Paramet
 
 /// JSON text split into XRECORD strings of at most 250 characters. Backslashes are written as
 /// `\u005c` so no chunk contains a DXF `\U+` escape.
+/// The drawing's LISP data (the `CADCRAFT_LDATA` header text) as XRECORD chunks.
+pub(crate) fn ldata_chunks(text: &str) -> Option<Vec<String>> {
+    if text.trim().is_empty() {
+        return None;
+    }
+    Some(json_chunks(&serde_json::to_string(text).ok()?))
+}
+
+/// The LISP data text back from its XRECORD.
+pub(crate) fn parse_ldata(text: &str) -> Option<String> {
+    serde_json::from_str::<String>(text.trim()).ok()
+}
+
 fn json_chunks(json: &str) -> Vec<String> {
     let mut safe = String::with_capacity(json.len());
     let mut it = json.chars().peekable();

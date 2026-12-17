@@ -19,6 +19,7 @@ pub mod read;
 mod startup;
 mod system;
 pub mod value;
+mod vla;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -87,6 +88,8 @@ pub struct Env {
     /// from the xdata its objects carry, so this only makes `regapp` answer like AutoCAD's and
     /// shows the names in the APPID table `tblsearch` lists.
     pub regapps: std::collections::BTreeSet<String>,
+    /// ActiveX objects' state: object ids, cell formats, reactors.
+    pub(crate) vla: vla::VlaState,
 }
 
 impl Default for Env {
@@ -108,6 +111,7 @@ impl Default for Env {
             objects: objects::Names::default(),
             printed_at: None,
             regapps: std::collections::BTreeSet::new(),
+            vla: vla::VlaState::default(),
         };
         builtins::install(&mut e);
         e
@@ -158,6 +162,12 @@ pub struct LispState {
     pub(crate) limits: Limits,
     /// The host draws frames and calls [`Session::lisp_tick`] in each ([`Session::lisp_by_frames`]).
     frames: bool,
+    /// Routines started so far (the reactors don't take a routine's own changes for a command's).
+    runs: u64,
+    /// The next routine is a reactor's: its changes join the command's undo step.
+    no_undo: bool,
+    /// Reactor calls commands set off, by drawing, waiting for the interface to be idle.
+    pending_reactors: Vec<(u64, Value)>,
 }
 
 /// What U and REDO inside the running routine take back: the commands it ran, each as the drawing
@@ -343,8 +353,10 @@ impl Session {
             return Err(crate::EngineError::Other("a LISP routine is already running".into()));
         }
         self.lisp.active = true;
+        self.lisp.runs += 1;
+        let no_undo = std::mem::take(&mut self.lisp.no_undo);
         let st = self.state()?;
-        let before = Some((st.doc.clone(), st.selection.clone()));
+        let before = if no_undo { None } else { Some((st.doc.clone(), st.selection.clone())) };
         let uid = st.uid;
         let hosts = u8::from(self.running.is_some()) + u8::from(self.suspended.is_some());
         self.lisp.steps = RoutineSteps { uid, hosts, ..RoutineSteps::default() };
@@ -397,6 +409,52 @@ impl Session {
                 r.waiting = None;
             }
             self.lisp_drive();
+        }
+        // Reactors set up by routines (`vlr-object-reactor`, `vlr-command-reactor`).
+        self.vla_reactors();
+    }
+
+    /// Routines started so far.
+    pub(crate) fn lisp_runs(&self) -> u64 {
+        self.lisp.runs
+    }
+
+    /// The LISP environment of drawing `uid`, while no routine holds it.
+    pub(crate) fn lisp_env_mut(&mut self, uid: u64) -> Option<&mut Env> {
+        self.lisp.envs.get_mut(&uid)
+    }
+
+    /// Keep reactor calls for the active drawing until nothing runs.
+    pub(crate) fn lisp_queue_reactors(&mut self, forms: Vec<Value>) {
+        let uid = self.state().map(|s| s.uid).unwrap_or(0);
+        self.lisp.pending_reactors.extend(forms.into_iter().map(|f| (uid, f)));
+    }
+
+    /// The waiting reactor calls of the active drawing (those of closed drawings are dropped).
+    pub(crate) fn lisp_take_reactors(&mut self) -> Vec<Value> {
+        if self.lisp.pending_reactors.is_empty() {
+            return Vec::new();
+        }
+        let uid = self.state().map(|s| s.uid).unwrap_or(0);
+        let all = std::mem::take(&mut self.lisp.pending_reactors);
+        let mut out = Vec::new();
+        for (u, f) in all {
+            if u == uid {
+                out.push(f);
+            } else if self.docs.iter().any(|d| d.uid == u) {
+                self.lisp.pending_reactors.push((u, f));
+            }
+        }
+        out
+    }
+
+    /// Run reactor callbacks: their changes belong to the command that set them off, so U takes
+    /// both back together.
+    pub(crate) fn lisp_run_reactors(&mut self, forms: Vec<Value>) {
+        self.lisp.no_undo = true;
+        if let Err(e) = self.lisp_start(Machine::forms(forms), false, false, Vec::new(), "REACTOR".into(), false) {
+            self.lisp.no_undo = false;
+            self.echo(e.to_string());
         }
     }
 
@@ -676,6 +734,12 @@ impl Session {
                 st.push_undo(crate::Snapshot { label: run.label.clone(), doc, selection: sel });
                 st.revision += 1;
             }
+        }
+        // The routine's own changes are no command's: the reactors watch on from here.
+        if !env.vla.reactors.is_empty()
+            && let Some(st) = self.docs.iter().find(|d| d.uid == run.uid)
+        {
+            vla::resync(&mut env, &st.doc, st.revision, self.commands_ended, self.lisp.runs);
         }
         self.lisp_env_put(run.uid, env);
         for message in hatch_messages {

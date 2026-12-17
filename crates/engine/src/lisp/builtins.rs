@@ -86,6 +86,7 @@ static BUILTINS: &[Builtin] = &[
     special!("WHILE", Special::While),
     special!("REPEAT", Special::Repeat),
     special!("FOREACH", Special::Foreach),
+    special!("VLAX-FOR", Special::VlaxFor),
     special!("PROGN", Special::Progn),
     special!("AND", Special::And),
     special!("OR", Special::Or),
@@ -354,6 +355,7 @@ pub fn install(env: &mut Env) {
     env.globals.insert(Sym::new("T"), Value::t());
     env.globals.insert(Sym::new("PI"), Value::Real(std::f64::consts::PI));
     env.globals.insert(Sym::new("PAUSE"), Value::str("\\"));
+    super::vla::install(env);
     #[cfg(test)]
     env.globals.insert(Sym::new(TEST_PANIC.name), Value::Subr(&TEST_PANIC));
 }

@@ -243,6 +243,8 @@ pub enum Value {
     File(u32),
     Subr(&'static Builtin),
     Func(Arc<Func>),
+    /// An ActiveX object (`vla-…`, `vlax-…`) or a reactor (`vlr-…`): see `vla.rs`.
+    Vla(Arc<super::vla::Vla>),
 }
 
 impl Value {
@@ -337,6 +339,7 @@ impl Value {
             Value::File(_) => "FILE",
             Value::Subr(_) => "SUBR",
             Value::Func(_) => "USUBR",
+            Value::Vla(o) => o.type_name(),
         })
     }
     /// A 2D or 3D point given as a list of two or three numbers.
@@ -450,6 +453,7 @@ fn atom_equal(a: &Value, b: &Value, fuzz: f64) -> bool {
         (Value::PickSet(x), Value::PickSet(y)) => x.id == y.id,
         (Value::Subr(x), Value::Subr(y)) => std::ptr::eq(*x, *y),
         (Value::Func(x), Value::Func(y)) => Arc::ptr_eq(x, y),
+        (Value::Vla(x), Value::Vla(y)) => x == y,
         (x, y) => match (x.as_number(), y.as_number()) {
             (Some(p), Some(q)) if matches!(x, Value::Real(_)) || matches!(y, Value::Real(_)) || fuzz > 0.0 => (p - q).abs() <= fuzz,
             _ => false,
@@ -596,6 +600,7 @@ fn write_value(out: &mut String, v: &Value, escape: bool, depth: usize) {
         Value::File(f) => out.push_str(&format!("#<FILE {f:x}>")),
         Value::Subr(b) => out.push_str(&format!("#<SUBR @{} {}>", "0", b.name)),
         Value::Func(f) => out.push_str(&format!("#<USUBR {}>", f.name.as_ref().map_or("-lambda-", |s| s.name()))),
+        Value::Vla(o) => out.push_str(&o.printed()),
     }
 }
 

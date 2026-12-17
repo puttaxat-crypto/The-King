@@ -181,7 +181,7 @@ fn edit(s: &mut Session, p: &Value, id: &str, f: impl FnOnce(&mut Table) -> std:
 }
 
 /// Make the cell grid rows × cols.
-fn normalize(t: &mut Table) {
+pub(crate) fn normalize(t: &mut Table) {
     let rows = t.row_heights.len().min(MAX_ROWS);
     let cols = t.col_widths.len().min(MAX_COLS);
     t.row_heights.truncate(rows);
@@ -272,7 +272,7 @@ fn shift_formulas(t: &mut Table, shift: formula::Shift) {
     }
 }
 
-fn run_insert_row(s: &mut Session, p: &Value) -> Result<Value> {
+pub(crate) fn run_insert_row(s: &mut Session, p: &Value) -> Result<Value> {
     edit(s, p, "table.insertrow", |t| {
         if t.cells.len() >= MAX_ROWS {
             return Err("too many rows".into());
@@ -303,7 +303,7 @@ fn run_insert_row(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 
-fn run_delete_row(s: &mut Session, p: &Value) -> Result<Value> {
+pub(crate) fn run_delete_row(s: &mut Session, p: &Value) -> Result<Value> {
     edit(s, p, "table.deleterow", |t| {
         let r = usize_param(p, "row").ok_or("`row` is required")?;
         if r >= t.cells.len() || t.cells.len() <= 1 {

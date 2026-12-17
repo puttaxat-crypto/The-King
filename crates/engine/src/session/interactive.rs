@@ -568,9 +568,12 @@ impl Session {
             }
             self.echo(format!("Internal error in {id}: {}", crate::guard::message(&*p)));
         }
+        self.vla_after_command();
     }
 
     fn finish_guarded(&mut self, run: Running, cancelled: bool) {
+        self.commands_ended += 1;
+        self.last_ended = Some((run.id.trim_start_matches(['_', '.']).to_ascii_uppercase(), cancelled));
         // A typed selection mode or SIngle never outlives its command.
         self.select_mode = None;
         self.select_single = false;

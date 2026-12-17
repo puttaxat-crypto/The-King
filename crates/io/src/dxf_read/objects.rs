@@ -314,6 +314,9 @@ impl<'a> Objects<'a> {
         if let Some(style) = self.xrecord_text(crate::dxf_ext::MLEADER_STYLE_KEY).filter(|s| !s.trim().is_empty()) {
             d.header.set_str("CMLEADERSTYLE", &style);
         }
+        if let Some(text) = self.xrecord_text(crate::dxf_ext::LDATA_KEY).and_then(|t| crate::dxf_ext::parse_ldata(&t)) {
+            d.header.set_str(crate::dxf_ext::LDATA_KEY, &text);
+        }
         self.apply_ucs_name(d);
         self.apply_table_styles(d);
         self.apply_table_style_fixes(d, rx);

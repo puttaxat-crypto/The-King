@@ -127,6 +127,10 @@ pub struct Session {
     /// The last command that ended by itself, not cancelled: its number in `commands_started`, and
     /// whether it took new handles (it added to the drawing, and nothing took that back).
     pub last_finished: Option<(u64, bool)>,
+    /// Commands ended so far, and the last one's name and whether it was cancelled: what LISP's
+    /// command reactors are told.
+    pub(crate) commands_ended: u64,
+    pub(crate) last_ended: Option<(String, bool)>,
     /// A script is running ([`Session::script`]); a SCRIPT command inside it is refused.
     in_script: bool,
     /// The LISP evaluator is running ([`Session::lisp_drive`]): what a routine feeds the command
@@ -252,6 +256,8 @@ impl Session {
             inputs: 0,
             command_origin: Origin::Person,
             last_finished: None,
+            commands_ended: 0,
+            last_ended: None,
             in_script: false,
             program_input: false,
             suspended: None,

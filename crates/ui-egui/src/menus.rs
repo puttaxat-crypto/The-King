@@ -1104,8 +1104,13 @@ pub fn shortcuts(app: &mut CadApp, ctx: &egui::Context) {
             }
         }
     }
+    // Something typed at the command line: Ctrl+A selects its text there (v06), not the drawing.
+    let typing = !app.cmd.buffer.is_empty();
     ctx.input_mut(|i| {
         for (s, id) in &pairs {
+            if typing && id == "selectall" {
+                continue;
+            }
             if i.consume_shortcut(s) && !(pasted_table && matches!(id.as_str(), "pasteclip" | "pasteblock")) && !seen_cmds.contains(id) {
                 seen_cmds.push(id.clone());
                 queue.push(QueuedShortcut::Command { id: id.clone(), from_clipboard: false });

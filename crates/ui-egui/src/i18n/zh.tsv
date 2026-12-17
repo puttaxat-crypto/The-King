@@ -1541,3 +1541,18 @@ menu	View	视图
 
 # ArtCraft feature naming
 	Additional Tools	其他工具
+
+# 3D views (v08)
+	3D Views	三维视图
+	Back	后视
+	Bottom	仰视
+	Front	前视
+	Get 3D View	获取三维视图
+	NE Isometric	东北等轴测
+	NW Isometric	西北等轴测
+	Plan View	平面视图
+	SE Isometric	东南等轴测
+	SW Isometric	西南等轴测
+	Set 3D View	设置三维视图
+	Top	俯视
+	Viewpoint	视点

@@ -57,6 +57,13 @@ pub struct CmdLine {
     /// The command line's Paste menu item asked the window for the clipboard; its text goes to
     /// the command line, whatever it is (unless it is a drawing's).
     pub paste_requested: bool,
+    /// The caret and selection in `buffer` (v06): the text they were set for, the selection's
+    /// anchor and the caret, as byte offsets. They hold only while the buffer is that text;
+    /// anything else that changes the buffer (history, a picked option, Escape) puts the caret
+    /// back at the end with nothing selected.
+    edit: Option<(String, usize, usize)>,
+    /// A drag over the typed text started at this byte offset.
+    drag_anchor: Option<usize>,
 }
 
 /// The most history lines the command line shows above its bar.
@@ -225,7 +232,174 @@ fn suggestions(prefix: &str, is_own_command: &dyn Fn(&str) -> bool) -> Vec<Sugge
     out
 }
 
+/// A combining mark (a vowel or tone written above or below a Lao or Thai consonant, or an
+/// accent): the caret never stops before one, so a cluster such as ນ້ຳ moves and erases whole.
+pub fn is_mark(c: char) -> bool {
+    matches!(c,
+        '\u{0300}'..='\u{036F}'
+        | '\u{0E31}' | '\u{0E34}'..='\u{0E3A}' | '\u{0E47}'..='\u{0E4E}'
+        | '\u{0EB1}' | '\u{0EB4}'..='\u{0EBC}' | '\u{0EC8}'..='\u{0ECE}'
+        | '\u{200C}' | '\u{200D}' | '\u{FE00}'..='\u{FE0F}')
+}
+
+/// The caret stop after `at` in `s` (the end of the next character and its marks).
+pub fn next_stop(s: &str, at: usize) -> usize {
+    let mut it = s[at..].char_indices();
+    if it.next().is_none() {
+        return s.len();
+    }
+    for (i, c) in it {
+        if !is_mark(c) {
+            return at + i;
+        }
+    }
+    s.len()
+}
+
+/// The caret stop before `at` in `s` (the start of the character whose marks end there).
+pub fn prev_stop(s: &str, at: usize) -> usize {
+    let mut i = at;
+    while let Some(c) = s[..i].chars().next_back() {
+        i -= c.len_utf8();
+        if !is_mark(c) {
+            break;
+        }
+    }
+    i
+}
+
+/// The start of the word before `at` (Ctrl+Left), or the end of the word after it (Ctrl+Right).
+pub fn word_stop(s: &str, at: usize, forward: bool) -> usize {
+    let word = |c: char| c.is_alphanumeric() || is_mark(c) || c == '_' || c == '.';
+    if forward {
+        let mut i = at;
+        let mut seen = false;
+        for (j, c) in s[at..].char_indices() {
+            if word(c) {
+                seen = true;
+            } else if seen {
+                return at + j;
+            }
+            i = at + j + c.len_utf8();
+        }
+        i
+    } else {
+        let mut i = at;
+        let mut seen = false;
+        for (j, c) in s[..at].char_indices().rev() {
+            if word(c) {
+                seen = true;
+            } else if seen {
+                return j + c.len_utf8();
+            }
+            i = j;
+        }
+        i
+    }
+}
+
 impl CmdLine {
+    /// The selection's anchor and the caret (byte offsets): both at the end unless they were set
+    /// for the text now typed.
+    pub fn cursor(&self) -> (usize, usize) {
+        match &self.edit {
+            Some((t, a, c)) if *t == self.buffer && *a <= t.len() && *c <= t.len() => (*a, *c),
+            _ => (self.buffer.len(), self.buffer.len()),
+        }
+    }
+
+    /// Place the anchor and the caret.
+    pub fn set_cursor(&mut self, anchor: usize, caret: usize) {
+        let n = self.buffer.len();
+        let fix = |i: usize| {
+            let mut i = i.min(n);
+            while !self.buffer.is_char_boundary(i) {
+                i -= 1;
+            }
+            i
+        };
+        let (a, c) = (fix(anchor), fix(caret));
+        self.edit = (a != n || c != n).then(|| (self.buffer.clone(), a, c));
+    }
+
+    /// The selected range, if any.
+    pub fn selection(&self) -> Option<std::ops::Range<usize>> {
+        let (a, c) = self.cursor();
+        (a != c).then(|| a.min(c)..a.max(c))
+    }
+
+    /// The selected text, if any.
+    pub fn selected_text(&self) -> Option<String> {
+        self.selection().map(|r| self.buffer[r].to_string())
+    }
+
+    /// Whether the caret is at the end with nothing selected (typing appends, as before).
+    fn at_end(&self) -> bool {
+        self.cursor() == (self.buffer.len(), self.buffer.len())
+    }
+
+    /// Select everything typed (Ctrl+A at the command line).
+    pub fn select_all(&mut self) {
+        self.set_cursor(0, self.buffer.len());
+    }
+
+    /// Replace the selection (or insert at the caret) with `text`.
+    fn replace_selection(&mut self, text: &str) {
+        let (a, c) = self.cursor();
+        let r = a.min(c)..a.max(c);
+        let at = r.start + text.len();
+        self.buffer.replace_range(r, text);
+        self.first_active = None;
+        self.locked_second = None;
+        self.set_cursor(at, at);
+    }
+
+    /// Erase the selection; `false` when nothing was selected.
+    pub fn delete_selection(&mut self) -> bool {
+        if self.selection().is_none() {
+            return false;
+        }
+        self.replace_selection("");
+        true
+    }
+
+    /// Move the caret: `to` from the caret; with `extend` the anchor stays (Shift).
+    fn move_caret(&mut self, extend: bool, to: impl Fn(&str, usize) -> usize) {
+        let (a, c) = self.cursor();
+        let n = to(&self.buffer, c);
+        self.set_cursor(if extend { a } else { n }, n);
+    }
+
+    /// Left or Right without Shift collapses a selection to its edge, as text fields do.
+    fn arrow(&mut self, forward: bool, extend: bool, word: bool) {
+        if !extend && let Some(r) = self.selection() {
+            let at = if forward { r.end } else { r.start };
+            self.set_cursor(at, at);
+            return;
+        }
+        self.move_caret(extend, |s, c| match (forward, word) {
+            (true, false) => next_stop(s, c),
+            (false, false) => prev_stop(s, c),
+            (f, true) => word_stop(s, c, f),
+        });
+    }
+
+    /// Delete (forward): the selection, else the cluster after the caret. `false` when there was
+    /// nothing to delete.
+    fn delete_forward(&mut self) -> bool {
+        if self.delete_selection() {
+            return true;
+        }
+        let (_, c) = self.cursor();
+        if c >= self.buffer.len() {
+            return false;
+        }
+        let e = next_stop(&self.buffer, c);
+        self.buffer.replace_range(c..e, "");
+        self.set_cursor(c, c);
+        true
+    }
+
     fn suggestion_index(&self) -> Option<usize> {
         self.suggestion.as_ref().filter(|(prefix, _)| prefix == &self.buffer).map(|(_, index)| *index)
     }
@@ -280,7 +454,11 @@ impl CmdLine {
             self.locked_second = keep_lock.then(|| self.buffer.clone());
             return;
         }
-        self.buffer.push_str(text);
+        if self.at_end() {
+            self.buffer.push_str(text);
+        } else {
+            self.replace_selection(text);
+        }
     }
 
     /// The typed entry is used up or thrown away (a click placed the point, or Escape): the text
@@ -288,6 +466,7 @@ impl CmdLine {
     /// again later does not lock anything without Tab.
     pub fn clear_entry(&mut self) {
         self.buffer.clear();
+        self.edit = None;
         self.suggestion = None;
         self.first_active = None;
         self.locked_second = None;
@@ -305,7 +484,20 @@ impl CmdLine {
             self.locked_second = keep_lock.then(|| self.buffer.clone());
             return;
         }
-        self.buffer.pop();
+        if self.delete_selection() {
+            return;
+        }
+        let (_, c) = self.cursor();
+        if c == self.buffer.len() {
+            // From the end: the last cluster's last character, as before (a tone mark first).
+            self.buffer.pop();
+            return;
+        }
+        if c > 0 {
+            let start = c - self.buffer[..c].chars().next_back().map_or(0, char::len_utf8);
+            self.buffer.replace_range(start..c, "");
+            self.set_cursor(start, start);
+        }
     }
 
     /// The options menu row under `at` (screen), if the menu is open.
@@ -426,9 +618,20 @@ pub fn copy_text(app: &mut CadApp, ctx: &egui::Context, cut: bool) {
     if history_selected(ctx) || app.cmd.buffer.is_empty() {
         return;
     }
-    ctx.copy_text(app.cmd.buffer.clone());
-    if cut {
-        app.cmd.clear_entry();
+    // The selected part of what is typed, else all of it.
+    match app.cmd.selected_text() {
+        Some(sel) => {
+            ctx.copy_text(sel);
+            if cut {
+                app.cmd.delete_selection();
+            }
+        }
+        None => {
+            ctx.copy_text(app.cmd.buffer.clone());
+            if cut {
+                app.cmd.clear_entry();
+            }
+        }
     }
 }
 
@@ -598,6 +801,16 @@ pub fn keyboard(app: &mut CadApp, ctx: &egui::Context) {
                     }
                 }
                 Key::Tab => tab(app),
+                // v06: the caret and selection in what is typed.
+                Key::ArrowLeft | Key::ArrowRight if !app.cmd.buffer.is_empty() && !modifiers.alt => {
+                    app.cmd.arrow(key == Key::ArrowRight, modifiers.shift, modifiers.command || modifiers.ctrl);
+                }
+                Key::Home if !app.cmd.buffer.is_empty() => app.cmd.move_caret(modifiers.shift, |_, _| 0),
+                Key::End if !app.cmd.buffer.is_empty() => app.cmd.move_caret(modifiers.shift, |s, _| s.len()),
+                Key::A if (modifiers.command || modifiers.ctrl) && !modifiers.shift && !app.cmd.buffer.is_empty() => app.cmd.select_all(),
+                Key::Delete if !app.cmd.buffer.is_empty() => {
+                    app.cmd.delete_forward();
+                }
                 Key::Delete if app.cmd.buffer.is_empty() && !app.session.prompting() => {
                     let _ = app.run("erase.selection", serde_json::json!({}));
                 }
@@ -843,8 +1056,63 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui, canvas: Rect) {
     }
     let g = p.layout_no_wrap(app.cmd.buffer.clone(), font.clone(), t.text);
     let gw = g.size().x;
-    p.galley(pos2(x, bar.center().y - g.size().y / 2.0), g, t.text);
-    let mut caret_x = x + gw;
+    let text_pos = pos2(x, bar.center().y - g.size().y / 2.0);
+    // v06: the caret and selection in the typed text. A click places the caret, a drag selects,
+    // a double click selects it all; the selection is drawn in the selection blue.
+    let buf = app.cmd.buffer.clone();
+    let byte_of = |chars: usize| buf.char_indices().nth(chars).map_or(buf.len(), |(i, _)| i);
+    let chars_of = |bytes: usize| buf[..bytes.min(buf.len())].chars().count();
+    let x_of = |bytes: usize| text_pos.x + g.pos_from_cursor(egui::text::CCursor::new(chars_of(bytes))).min.x;
+    if !app.cmd.buffer.is_empty() {
+        let hit = Rect::from_min_max(pos2(x - 4.0, bar.top()), pos2((x + gw + 40.0).min(bar.right() - 28.0), bar.bottom()));
+        let resp = ui.interact(hit, ui.scope_id().with("cmd_text"), Sense::click_and_drag());
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+        }
+        let at = |pos: Pos2| {
+            let cc = g.cursor_from_pos(pos - text_pos);
+            let b = byte_of(cc.index.0);
+            // Never inside a cluster: a mark goes with its consonant.
+            if b < buf.len() && buf[b..].chars().next().is_some_and(is_mark) { next_stop(&buf, prev_stop(&buf, b)) } else { b }
+        };
+        if resp.double_clicked() {
+            app.cmd.select_all();
+            app.cmd.focus = true;
+        } else if resp.drag_started() {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                let b = at(pos);
+                let shift = ui.input(|i| i.modifiers.shift);
+                let anchor = if shift { app.cmd.cursor().0 } else { b };
+                app.cmd.drag_anchor = Some(anchor);
+                app.cmd.set_cursor(anchor, b);
+                app.cmd.focus = true;
+            }
+        } else if resp.dragged() {
+            if let (Some(pos), Some(anchor)) = (resp.interact_pointer_pos(), app.cmd.drag_anchor) {
+                let b = at(pos);
+                app.cmd.set_cursor(anchor, b);
+            }
+        } else if resp.clicked() {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                let b = at(pos);
+                let shift = ui.input(|i| i.modifiers.shift);
+                let anchor = if shift { app.cmd.cursor().0 } else { b };
+                app.cmd.set_cursor(anchor, b);
+                app.cmd.focus = true;
+            }
+        }
+        if resp.drag_stopped() {
+            app.cmd.drag_anchor = None;
+        }
+    }
+    if let Some(r) = app.cmd.selection() {
+        let (x0, x1) = (x_of(r.start), x_of(r.end));
+        let sel = Rect::from_min_max(pos2(x0, bar.top() + 4.0), pos2(x1.max(x0 + 1.0), bar.bottom() - 4.0));
+        p.rect_filled(sel, 2.0, ui.visuals().selection.bg_fill);
+    }
+    p.galley(text_pos, g.clone(), t.text);
+    let (_, caret_at) = app.cmd.cursor();
+    let mut caret_x = if caret_at >= app.cmd.buffer.len() { x + gw } else { x_of(caret_at) };
     // The IME's composition text sits after the buffer (underlined) until it is committed.
     if !app.cmd.preedit.is_empty() {
         let pg = p.layout_no_wrap(app.cmd.preedit.clone(), font, t.text);
@@ -1835,5 +2103,73 @@ mod lisp_space_tests {
         // A free-text prompt still keeps spaces after a closing parenthesis as text.
         send(&mut app, "-text 0,0 2.5 0 (3+4) 5");
         assert_eq!(app.cmd.buffer, "(3+4) 5");
+    }
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    fn line(s: &str) -> CmdLine {
+        CmdLine { buffer: s.to_string(), ..Default::default() }
+    }
+
+    #[test]
+    fn lao_clusters_move_and_erase_whole() {
+        let s = "ນ້ຳກິນ";
+        // ນ + ້ (mark) + ຳ: the caret stops after the mark, not between consonant and tone.
+        assert_eq!(next_stop(s, 0), "ນ້".len());
+        assert_eq!(prev_stop(s, "ນ້".len()), 0);
+        assert_eq!(next_stop(s, "ນ້ຳ".len()), "ນ້ຳກິ".len());
+        let mut c = line(s);
+        c.set_cursor(0, 0);
+        c.arrow(true, true, false);
+        assert_eq!(c.selected_text().as_deref(), Some("ນ້"));
+        assert!(c.delete_forward());
+        assert_eq!(c.buffer, "ຳກິນ");
+    }
+
+    #[test]
+    fn typing_replaces_the_selection_and_keys_edit_inside() {
+        let mut c = line("LINE 0,0");
+        c.select_all();
+        assert_eq!(c.selected_text().as_deref(), Some("LINE 0,0"));
+        c.type_text("CIRCLE", None);
+        assert_eq!(c.buffer, "CIRCLE");
+        assert_eq!(c.cursor(), (6, 6));
+        // Home, Shift+Right twice, type over.
+        c.move_caret(false, |_, _| 0);
+        c.arrow(true, true, false);
+        c.arrow(true, true, false);
+        c.type_text("ar", None);
+        assert_eq!(c.buffer, "arRCLE");
+        // Backspace inside, Delete inside.
+        c.backspace();
+        assert_eq!(c.buffer, "aRCLE");
+        assert!(c.delete_forward());
+        assert_eq!(c.buffer, "aCLE");
+        // Ctrl+Shift+Left selects the word before the caret.
+        c.move_caret(false, |s, _| s.len());
+        c.arrow(false, true, true);
+        assert_eq!(c.selected_text().as_deref(), Some("aCLE"));
+        // A buffer changed elsewhere (history) puts the caret back at the end.
+        c.buffer = "MOVE".into();
+        assert_eq!(c.cursor(), (4, 4));
+        assert!(c.selection().is_none());
+        c.backspace();
+        assert_eq!(c.buffer, "MOV");
+    }
+
+    #[test]
+    fn left_without_shift_collapses_the_selection() {
+        let mut c = line("abc def");
+        c.set_cursor(1, 5);
+        c.arrow(false, false, false);
+        assert_eq!(c.cursor(), (1, 1));
+        c.set_cursor(1, 5);
+        c.arrow(true, false, false);
+        assert_eq!(c.cursor(), (5, 5));
+        assert_eq!(word_stop("abc def", 0, true), 3);
+        assert_eq!(word_stop("abc def", 7, false), 4);
     }
 }

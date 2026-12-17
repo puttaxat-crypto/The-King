@@ -30,7 +30,7 @@ pub(super) fn draw_tiles(app: &CadApp, ui: &egui::Ui, tiles: &[(Rect, cadcraft_e
         if let Some(list) = &app.canvas.list {
             draw_list(&p, &xf, list, bg, app.session.settings.lwdisplay);
         }
-        viewport_label(&p, *r);
+        viewport_label(&p, *r, None);
     }
     let p = ui.painter();
     for (r, tile) in tiles {
@@ -67,10 +67,25 @@ pub(super) fn draw_ucs_icon(p: &egui::Painter, at: &crate::viewcube::IconPlace) 
     p.text(o + y * (arm + 10.0), egui::Align2::CENTER_CENTER, crate::tl!("Y"), f, t.canvas_ink);
 }
 
-pub(super) fn viewport_label(p: &egui::Painter, rect: Rect) {
+/// The viewport's label: its view (Top, Front, SW Isometric … or Custom while orbited) and style.
+pub(super) fn viewport_label(p: &egui::Painter, rect: Rect, view: Option<cadcraft_render::View3d>) {
     let t = Tokens::get();
     let at = pos2(rect.left() + 10.0, rect.top() + 8.0);
-    p.text(at, egui::Align2::LEFT_TOP, crate::tl!("+  |  Top  |  2D Wireframe"), crate::theme::small(), t.canvas_ink);
+    let text = match view.filter(|v| !v.is_plan()) {
+        None => crate::tl!("+  |  Top  |  2D Wireframe").to_string(),
+        Some(v) => {
+            let d = v.direction();
+            let name = cadcraft_render::ViewPreset::ALL
+                .iter()
+                .find(|p| {
+                    let e = p.view().direction();
+                    (d.x - e.x).abs() < 1e-6 && (d.y - e.y).abs() < 1e-6 && (d.z - e.z).abs() < 1e-6
+                })
+                .map_or(crate::tl!("Custom"), |p| crate::i18n::t(p.name()));
+            format!("+  |  {name}  |  {}", crate::tl!("2D Wireframe"))
+        }
+    };
+    p.text(at, egui::Align2::LEFT_TOP, text, crate::theme::small(), t.canvas_ink);
 }
 
 pub(super) fn draw_viewcube(app: &mut CadApp, ui: &mut egui::Ui, rect: Rect) {

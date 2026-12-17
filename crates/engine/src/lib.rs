@@ -374,8 +374,17 @@ impl Session {
     pub fn echo(&mut self, msg: impl Into<String>) {
         let m = msg.into();
         log::debug!("{m}");
-        self.log.push(m);
-        self.echoed = self.echoed.saturating_add(1);
+        // v07: a message of several lines (an error, a routine's prompt or alert text) is that
+        // many history lines, so the command line never draws lines over each other.
+        if m.contains('\n') {
+            for line in m.split('\n') {
+                self.log.push(line.trim_end_matches('\r').to_string());
+                self.echoed = self.echoed.saturating_add(1);
+            }
+        } else {
+            self.log.push(m);
+            self.echoed = self.echoed.saturating_add(1);
+        }
         if self.log.len() > 5000 {
             self.log.drain(..1000);
         }

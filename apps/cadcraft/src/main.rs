@@ -591,6 +591,8 @@ fn main() -> eframe::Result {
     }
     let Some(arguments) = prepare_launch() else { return Ok(()) };
     cadcraft_io::dwg_worker::use_own_worker();
+    // v07: routines run here may start other programs (STARTAPP) and drive them (Excel by COM).
+    cadcraft_engine::lisp::com::allow_external_programs(true);
     cadcraft_ui_egui::dialogs::set_build_version(built_version());
     // First, so every start-up record is captured; see `logging`.
     let logger = logging::install();

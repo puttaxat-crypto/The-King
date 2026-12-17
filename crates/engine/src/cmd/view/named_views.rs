@@ -93,8 +93,8 @@ fn run_view(s: &mut Session, p: &Value) -> Result<Value> {
             Ok(json!({ "layerSnapshot": s.settings.view_layer_snapshot }))
         }
         "orthographic" | "o" => {
-            let name = str_param(p, "name").unwrap_or("top");
-            let pr = cadcraft_render::ViewPreset::parse(name).ok_or_else(|| bad("view", "`name` must be top, bottom, front, back, left, right, swiso, seiso, neiso or nwiso"))?;
+            let pr = str_param(p, "name")
+                .and_then(cadcraft_render::ViewPreset::parse).ok_or_else(|| bad("view", "`name` must be top, bottom, front, back, left, right, swiso, seiso, neiso or nwiso"))?;
             s.set_view3d(pr.view(), true)?;
             Ok(json!({ "preset": pr.name() }))
         }

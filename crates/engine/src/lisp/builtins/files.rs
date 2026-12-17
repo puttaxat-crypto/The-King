@@ -41,7 +41,8 @@ impl LispFile {
 /// LISP `open`: a file handle, or nil when the file can't be opened or the automation roots refuse it.
 pub(super) fn open(ctx: &mut Ctx<'_>, a: Vec<Value>) -> Result<Flow, LispError> {
     arity(&a, 2, 3)?;
-    let path = string(&a[0])?.to_string();
+    // A bare or relative name is in the drawing's folder (Documents before it is saved), v07.
+    let path = crate::sysvars::full_path(ctx.s, &string(&a[0])?);
     let mode = string(&a[1])?.to_ascii_lowercase();
     let (writing, append) = match mode.as_str() {
         "r" => (false, false),

@@ -36,6 +36,8 @@ pub enum Vla {
     BlockEnt(Arc<str>, Handle),
     /// A reactor: its number, and whether it is an object reactor (else a command reactor).
     Reactor(u32, bool),
+    /// An object of another program (Excel and the like), reached through COM on Windows.
+    Com(Arc<super::com::ComObj>),
 }
 
 impl Vla {
@@ -57,6 +59,7 @@ impl Vla {
             Vla::Blocks => "#<VLA-OBJECT IAcadBlocks 0000000000000004>".into(),
             Vla::Block(n) => format!("#<VLA-OBJECT IAcadBlock {n}>"),
             Vla::Ent(h) | Vla::BlockEnt(_, h) => format!("#<VLA-OBJECT IAcadEntity {:016x}>", h.0),
+            Vla::Com(c) => c.printed(),
         }
     }
 }
@@ -115,6 +118,11 @@ fn obj(v: &Value) -> Result<Vla, LispError> {
 
 fn val(o: Vla) -> Value {
     Value::Vla(Arc::new(o))
+}
+
+/// A COM object of another program as a LISP value.
+pub(crate) fn com_value(o: super::com::ComObj) -> Value {
+    val(Vla::Com(Arc::new(o)))
 }
 
 fn arg(a: &[Value], i: usize) -> Result<&Value, LispError> {
@@ -646,6 +654,9 @@ fn object_name(kind: &EntityKind) -> &'static str {
 }
 
 fn get(ctx: &mut Ctx<'_>, o: &Vla, prop: &str, a: &[Value]) -> R {
+    if let Vla::Com(c) = o {
+        return super::com::call(c, prop, super::com::Call::Get, a);
+    }
     match (o, prop) {
         (_, "APPLICATION") => Ok(val(Vla::App)),
         (Vla::App, "ACTIVEDOCUMENT") | (_, "DOCUMENT") => Ok(val(Vla::Doc)),
@@ -719,6 +730,10 @@ fn text_alignment(v: i64) -> Option<(cadcraft_doc::HAlign, cadcraft_doc::VAlign)
 }
 
 fn put(ctx: &mut Ctx<'_>, o: &Vla, prop: &str, a: &[Value]) -> R {
+    if let Vla::Com(c) = o {
+        super::com::call(c, prop, super::com::Call::Put, a)?;
+        return Ok(Value::Nil);
+    }
     let v = arg(a, 0)?.clone();
     match prop {
         "LAYER" => {
@@ -830,6 +845,9 @@ fn add_to(ctx: &mut Ctx<'_>, owner: &Vla, kind: EntityKind) -> R {
 }
 
 fn method(ctx: &mut Ctx<'_>, o: &Vla, name: &str, a: &[Value]) -> R {
+    if let Vla::Com(c) = o {
+        return super::com::call(c, name, super::com::Call::Method, a);
+    }
     if matches!(o, Vla::Ent(_))
         && let Some(r) = table_method(ctx, o, name, a)
     {
@@ -1033,6 +1051,25 @@ vla_fns!(
     m_unmergecells "VLA-UNMERGECELLS",
     m_recompute "VLA-RECOMPUTETABLEBLOCK",
     m_generatelayout "VLA-GENERATELAYOUT",
+    get_visible "VLA-GET-VISIBLE",
+    put_visible "VLA-PUT-VISIBLE",
+    get_workbooks "VLA-GET-WORKBOOKS",
+    get_worksheets "VLA-GET-WORKSHEETS",
+    get_sheets "VLA-GET-SHEETS",
+    get_activesheet "VLA-GET-ACTIVESHEET",
+    get_activeworkbook "VLA-GET-ACTIVEWORKBOOK",
+    get_cells "VLA-GET-CELLS",
+    get_range "VLA-GET-RANGE",
+    get_value "VLA-GET-VALUE",
+    put_value "VLA-PUT-VALUE",
+    get_value2 "VLA-GET-VALUE2",
+    put_value2 "VLA-PUT-VALUE2",
+    put_displayalerts "VLA-PUT-DISPLAYALERTS",
+    m_saveas "VLA-SAVEAS",
+    m_save "VLA-SAVE",
+    m_quit "VLA-QUIT",
+    m_close "VLA-CLOSE",
+    m_open "VLA-OPEN",
 );
 
 fn get_acad_object(_c: &mut Ctx<'_>, _a: Vec<Value>) -> Result<Flow, LispError> {
@@ -1100,6 +1137,32 @@ fn variant_type(_c: &mut Ctx<'_>, a: Vec<Value>) -> Result<Flow, LispError> {
         Some(Value::Vla(_)) => 9,
         Some(_) => 12,
     })))
+}
+
+/// `vlax-get-or-create-object`, `vlax-get-object` and `vlax-create-object`: another program's
+/// object by its ProgID ("Excel.Application"), on Windows in the desktop app; nil elsewhere, so
+/// programs fall back to what they do when the program isn't installed.
+fn com_object(a: &[Value], existing: bool, new: bool) -> Result<Flow, LispError> {
+    let id = match arg(a, 0)? {
+        Value::Str(s) => s.to_string(),
+        other => return Err(LispError::bad_arg("stringp", other)),
+    };
+    if !super::com::external_allowed() {
+        return Ok(Flow::Value(Value::Nil));
+    }
+    Ok(Flow::Value(super::com::create(&id, existing, new).map_or(Value::Nil, com_value)))
+}
+
+fn get_or_create_object(_c: &mut Ctx<'_>, a: Vec<Value>) -> Result<Flow, LispError> {
+    com_object(&a, true, true)
+}
+
+fn get_object(_c: &mut Ctx<'_>, a: Vec<Value>) -> Result<Flow, LispError> {
+    com_object(&a, true, false)
+}
+
+fn create_object(_c: &mut Ctx<'_>, a: Vec<Value>) -> Result<Flow, LispError> {
+    com_object(&a, false, true)
 }
 
 fn nil_fn(_c: &mut Ctx<'_>, _a: Vec<Value>) -> Result<Flow, LispError> {
@@ -1607,9 +1670,9 @@ static VLAX_FNS: std::sync::LazyLock<Vec<Builtin>> = std::sync::LazyLock::new(||
         vlax_ctx("VLAX-TYPEINFO-AVAILABLE-P", t_fn),
         vlax_ctx("VLAX-PROPERTY-AVAILABLE-P", property_available_p),
         vlax_ctx("VLAX-METHOD-APPLICABLE-P", method_applicable_p),
-        vlax_ctx("VLAX-GET-OR-CREATE-OBJECT", nil_fn),
-        vlax_ctx("VLAX-GET-OBJECT", nil_fn),
-        vlax_ctx("VLAX-CREATE-OBJECT", nil_fn),
+        vlax_ctx("VLAX-GET-OR-CREATE-OBJECT", get_or_create_object),
+        vlax_ctx("VLAX-GET-OBJECT", get_object),
+        vlax_ctx("VLAX-CREATE-OBJECT", create_object),
         vlax_ctx("VLAX-LDATA-PUT", ldata_put),
         vlax_ctx("VLAX-LDATA-GET", ldata_get),
         vlax_ctx("VLAX-LDATA-DELETE", ldata_delete),

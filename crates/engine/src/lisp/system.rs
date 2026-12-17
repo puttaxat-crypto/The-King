@@ -317,6 +317,25 @@ fn env_table() -> &'static Mutex<HashMap<String, String>> {
     T.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// `(startapp app [file])`: starts another program, in the desktop app only; its process id,
+/// or nil when it can't be started.
+pub(super) fn startapp(a: &[Value]) -> R {
+    arity(a, 1, 2)?;
+    let app = string(&a[0])?;
+    let file = a.get(1).map(string).transpose()?;
+    if !super::com::external_allowed() || app.trim().is_empty() {
+        return Ok(Value::Nil);
+    }
+    let mut cmd = std::process::Command::new(app.trim());
+    if let Some(f) = file.filter(|f| !f.is_empty()) {
+        cmd.arg(f);
+    }
+    Ok(match cmd.spawn() {
+        Ok(child) => Value::Int(i32::try_from(child.id()).unwrap_or(1).max(1)),
+        Err(_) => Value::Nil,
+    })
+}
+
 /// Most variables `setenv` keeps.
 const MAX_ENV_VARS: usize = 4096;
 

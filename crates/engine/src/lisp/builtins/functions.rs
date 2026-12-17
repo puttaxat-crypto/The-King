@@ -286,7 +286,7 @@ pub(super) fn vl_catch_all_error_message(a: &[Value]) -> R {
 }
 
 pub(super) fn exit(_ctx: &mut Ctx<'_>, _a: Vec<Value>) -> Result<Flow, LispError> {
-    Err(LispError::quit("quit / exit abort"))
+    Err(LispError::quit(crate::lisp::EXIT_MSG))
 }
 
 /// `(load file [onfailure])`: evaluate a file's forms; its last value is the result.

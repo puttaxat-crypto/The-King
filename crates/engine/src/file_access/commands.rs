@@ -80,6 +80,20 @@ pub const REFUSED: &[(&str, &str)] = &[
 
 /// Commands that touch no file.
 pub const NO_FILES: &[&str] = &[
+    "view3d.top",
+    "view3d.bottom",
+    "view3d.left",
+    "view3d.right",
+    "view3d.front",
+    "view3d.back",
+    "view3d.swiso",
+    "view3d.seiso",
+    "view3d.neiso",
+    "view3d.nwiso",
+    "view3d.set",
+    "view3d.get",
+    "vpoint",
+    "plan",
     "ucs",
     "ucs.3point",
     "ucs.origin",

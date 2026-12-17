@@ -248,7 +248,7 @@ pub fn get(s: &Session, name: &str) -> Option<Value> {
         // file's own objects hold, as allocation skips them.
         "HANDSEED" => json!(format!("{:X}", s.doc().ok()?.next_handle().0)),
         // The drawing's folder with a trailing separator ("" while it has no file); DWGTITLED is 1 once it has one.
-        "DWGPREFIX" => json!(s.state().ok().and_then(|d| d.path.as_deref()).map(dwg_prefix).unwrap_or_default()),
+        "DWGPREFIX" => json!(file_folder(s).map(|d| with_separator(&d.to_string_lossy())).unwrap_or_default()),
         "DWGTITLED" => json!(s.state().map(|d| i32::from(d.path.is_some())).unwrap_or(0)),
         // 1: a command is active; 2: a transparent one, inside it.
         "CMDACTIVE" => json!(i32::from(s.running.is_some() || s.suspended.is_some()) + 2 * i32::from(s.suspended.is_some())),
@@ -309,18 +309,51 @@ pub fn get(s: &Session, name: &str) -> Option<Value> {
     Some(v)
 }
 
-/// DWGPREFIX: the folder of the drawing file, made absolute, with a trailing separator.
-fn dwg_prefix(path: &str) -> String {
-    let full = std::path::absolute(path).unwrap_or_else(|_| std::path::PathBuf::from(path));
-    match full.parent() {
-        Some(dir) => {
-            let mut text = dir.to_string_lossy().into_owned();
-            if !text.ends_with(std::path::MAIN_SEPARATOR) {
-                text.push(std::path::MAIN_SEPARATOR);
-            }
-            text
-        }
-        None => String::new(),
+/// `text` ending in a path separator.
+fn with_separator(text: &str) -> String {
+    let mut text = text.to_string();
+    if !text.is_empty() && !text.ends_with(['/', '\\']) {
+        text.push(std::path::MAIN_SEPARATOR);
+    }
+    text
+}
+
+/// The folder a drawing's routines read and write files in when they give a bare file name, and
+/// DWGPREFIX (v07): the drawing file's folder, made absolute; for a drawing not saved yet, the
+/// user's Documents folder (as AutoCAD does), so `(open "list.csv" "w")` never writes into the
+/// program's own folder.
+pub fn file_folder(s: &Session) -> Option<std::path::PathBuf> {
+    if let Some(path) = s.state().ok().and_then(|d| d.path.as_deref()) {
+        let full = std::path::absolute(path).unwrap_or_else(|_| std::path::PathBuf::from(path));
+        return full.parent().map(std::path::Path::to_path_buf);
+    }
+    documents_folder()
+}
+
+/// The user's Documents folder (or their home folder when it has none).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn documents_folder() -> Option<std::path::PathBuf> {
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(std::path::PathBuf::from)?;
+    // Windows with OneDrive backup keeps Documents under OneDrive.
+    let onedrive = std::env::var_os("OneDrive").map(|o| std::path::PathBuf::from(o).join("Documents"));
+    let docs = home.join("Documents");
+    Some(onedrive.filter(|d| cfg!(windows) && d.is_dir()).or_else(|| docs.is_dir().then_some(docs)).unwrap_or(home))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn documents_folder() -> Option<std::path::PathBuf> {
+    None
+}
+
+/// `name` as a full path: a bare or relative name is in [`file_folder`].
+pub fn full_path(s: &Session, name: &str) -> String {
+    let p = std::path::Path::new(name);
+    if name.is_empty() || p.is_absolute() || name.starts_with(['/', '\\']) || p.has_root() {
+        return name.to_string();
+    }
+    match file_folder(s) {
+        Some(dir) => dir.join(p).to_string_lossy().into_owned(),
+        None => name.to_string(),
     }
 }
 

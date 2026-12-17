@@ -820,6 +820,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "cadcraft-com"
+version = "0.22.1"
+
+[[package]]
 name = "cadcraft-constraints"
 version = "0.22.1"
 dependencies = [
@@ -846,6 +850,7 @@ name = "cadcraft-engine"
 version = "0.22.1"
 dependencies = [
  "cadcraft-color",
+ "cadcraft-com",
  "cadcraft-constraints",
  "cadcraft-doc",
  "cadcraft-fonts",

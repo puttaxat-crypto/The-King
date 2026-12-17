@@ -1,0 +1,13 @@
+[package]
+name = "cadcraft-com"
+description = "CADCraft: calls other Windows programs (Excel and the like) through COM IDispatch for Visual LISP"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# The rest of CADCraft forbids unsafe code; this crate is the one place that talks to Windows'
+# COM API, so it keeps its own lints.
+[lints.rust]
+unsafe_code = "allow"
+
+[dependencies]

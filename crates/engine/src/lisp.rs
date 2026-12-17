@@ -19,6 +19,7 @@ pub mod read;
 mod startup;
 mod system;
 pub mod value;
+pub mod com;
 mod vla;
 
 use std::collections::HashMap;
@@ -48,7 +49,15 @@ impl LispError {
     pub fn quit(msg: impl Into<String>) -> LispError {
         LispError { msg: msg.into(), quit: true }
     }
+    /// `(exit)` / `(quit)`: stops the routine, but `vl-catch-all-apply` catches it as AutoCAD's
+    /// does (its error object says "quit / exit abort"), so a routine can guard a call that exits.
+    pub fn is_exit(&self) -> bool {
+        self.quit && self.msg == EXIT_MSG
+    }
 }
+
+/// The message of `(exit)` and `(quit)`.
+pub const EXIT_MSG: &str = "quit / exit abort";
 
 /// One drawing's LISP environment.
 pub struct Env {

@@ -483,6 +483,14 @@ pub fn getfiled(ctx: &mut Ctx<'_>, args: Vec<Value>) -> Result<Flow, LispError> 
     let title = if title.is_empty() { "Enter file name".to_string() } else { title.trim_end_matches([' ', ':']).to_string() };
     // Flag 16, or a default ending in a path delimiter: the default is a folder, not a file name.
     let (dir, default) = if flags & 16 != 0 || default.ends_with(['/', '\\']) { (default, String::new()) } else { (String::new(), default) };
+    // v07: a bare name typed (or the default) is in the drawing's folder, Documents for a drawing
+    // not saved yet, and the answer is the full path, so the routine's `open` writes where the
+    // user expects and can tell them where.
+    let dir = if dir.is_empty() {
+        crate::sysvars::file_folder(ctx.s).map(|d| d.to_string_lossy().into_owned()).unwrap_or_default()
+    } else {
+        crate::sysvars::full_path(ctx.s, &dir)
+    };
     let message = if default.is_empty() { format!("{title}: ") } else { format!("{title} <{default}>: ") };
     // Flag 32: a new file may replace one that is there without asking.
     let file = FileAsk { ext, default, dir, confirm: flags & 32 == 0, replace: None };

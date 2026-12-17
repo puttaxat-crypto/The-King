@@ -6,7 +6,7 @@
 use cadcraft_doc::{Arc, Circle, Ellipse, EntityKind, Line, LwPolyline, Point, Polyline3d};
 use cadcraft_geom::{PolyVertex, Spline, Vec2, Vec3};
 
-use super::value::to_text;
+use super::value::{Value, to_text};
 use crate::Session;
 use crate::cmd::file::{EntityCodec, set_entity_codec};
 
@@ -360,12 +360,15 @@ fn getfiled_asks_at_the_command_line() {
     assert_eq!(s.prompt_text(), "Save drawing as: ");
     s.cmdline("plans/site").unwrap();
     assert!(!s.lisp_running());
-    assert_eq!(to_text(&s.lisp_var("F"), true), "\"plans/site.dxf\"");
+    // v07: a bare or relative name is in the drawing's folder (Documents before it is saved).
+    let folder = crate::sysvars::file_folder(&s).unwrap();
+    let full = |n: &str| to_text(&Value::str(&folder.join(n).to_string_lossy()), true);
+    assert_eq!(to_text(&s.lisp_var("F"), true), full("plans/site.dxf"));
     // Enter takes the default.
     s.cmdline("(setq f (getfiled \"Export\" \"out\" \"csv\" 1))").unwrap();
     assert_eq!(s.prompt_text(), "Export <out>: ");
     s.input(crate::Input::Enter).unwrap();
-    assert_eq!(to_text(&s.lisp_var("F"), true), "\"out.csv\"");
+    assert_eq!(to_text(&s.lisp_var("F"), true), full("out.csv"));
     // An existing file must exist: ask again; Enter with no default gives nil.
     s.cmdline("(setq f (getfiled \"Open\" \"\" \"lsp\" 0))").unwrap();
     s.cmdline("no-such-routine-anywhere").unwrap();
@@ -418,7 +421,8 @@ fn getfiled_asks_before_replacing_a_file() {
     s.cmdline("n").unwrap();
     assert_eq!(s.prompt_text(), "Save: ");
     s.cmdline("other").unwrap();
-    assert_eq!(to_text(&s.lisp_var("F"), true), "\"other.dxf\"");
+    // v07: a bare name is in the drawing's folder (Documents for an unsaved drawing).
+    assert_eq!(to_text(&s.lisp_var("F"), false), crate::sysvars::full_path(&s, "other.dxf"));
     // Flag 32 with flag 1: no question.
     s.cmdline("(setq f (getfiled \"Save\" \"\" \"dxf\" 33))").unwrap();
     s.cmdline(&real).unwrap();
@@ -435,10 +439,10 @@ fn getfiled_default_folder() {
     s.cmdline("(setq f (getfiled \"Save\" \"plans/\" \"dxf\" 1))").unwrap();
     assert_eq!(s.prompt_text(), "Save: ");
     s.cmdline("site").unwrap();
-    assert_eq!(to_text(&s.lisp_var("F"), false), "plans/site.dxf");
+    assert_eq!(to_text(&s.lisp_var("F"), false), crate::sysvars::full_path(&s, "plans/site.dxf"));
     s.cmdline("(setq f (getfiled \"Save\" \"plans\" \"dxf\" 17))").unwrap();
     s.cmdline("site").unwrap();
-    assert_eq!(to_text(&s.lisp_var("F"), false), std::path::Path::new("plans").join("site.dxf").to_string_lossy());
+    assert_eq!(to_text(&s.lisp_var("F"), false), std::path::Path::new(&crate::sysvars::full_path(&s, "plans")).join("site.dxf").to_string_lossy());
     // Enter with only a folder: no name, nil.
     s.cmdline("(setq f (getfiled \"Save\" \"plans/\" \"dxf\" 1))").unwrap();
     s.input(crate::Input::Enter).unwrap();
@@ -559,17 +563,17 @@ fn getfiled_extensions_spaces_and_cancel() {
     // The first of several extensions, with or without its dot; a name with spaces stays whole.
     s.cmdline("(setq f (getfiled \"Save\" \"\" \"dwg;dxf\" 1))").unwrap();
     s.cmdline("my plans/site plan").unwrap();
-    assert_eq!(to_text(&s.lisp_var("F"), true), "\"my plans/site plan.dwg\"");
+    assert_eq!(to_text(&s.lisp_var("F"), false), crate::sysvars::full_path(&s, "my plans/site plan.dwg"));
     s.cmdline("(setq f (getfiled \"Save\" \"\" \".csv\" 1))").unwrap();
     s.cmdline("\"quoted name\"").unwrap();
-    assert_eq!(to_text(&s.lisp_var("F"), true), "\"quoted name.csv\"");
+    assert_eq!(to_text(&s.lisp_var("F"), false), crate::sysvars::full_path(&s, "quoted name.csv"));
     // A name with its own extension keeps it; "*" adds none.
     s.cmdline("(setq f (getfiled \"Save\" \"\" \"dxf\" 1))").unwrap();
     s.cmdline("report.txt").unwrap();
-    assert_eq!(to_text(&s.lisp_var("F"), true), "\"report.txt\"");
+    assert_eq!(to_text(&s.lisp_var("F"), false), crate::sysvars::full_path(&s, "report.txt"));
     s.cmdline("(setq f (getfiled \"Save\" \"\" \"*\" 1))").unwrap();
     s.cmdline("README").unwrap();
-    assert_eq!(to_text(&s.lisp_var("F"), true), "\"README\"");
+    assert_eq!(to_text(&s.lisp_var("F"), false), crate::sysvars::full_path(&s, "README"));
     // An existing file is found.
     let dir = std::env::temp_dir().join(format!("cadcraft-getfiled-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

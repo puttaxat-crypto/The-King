@@ -306,7 +306,7 @@ impl Machine {
                 Frame::Unbind { saved } => restore(ctx.env, saved),
                 Frame::Foreach { var, saved, .. } => restore(ctx.env, vec![(var, saved)]),
                 Frame::Walk { .. } => self.walks = self.walks.saturating_sub(1),
-                Frame::Catch if !e.quit => {
+                Frame::Catch if !e.quit || e.is_exit() => {
                     self.state = State::Ret(super::builtins::catch_all_error(&e.msg));
                     return None;
                 }

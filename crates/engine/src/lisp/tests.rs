@@ -1344,7 +1344,11 @@ fn tables_and_variables() {
 #[test]
 fn getvar_drawing_and_session_variables() {
     let mut s = session();
-    assert_eq!(ok(&mut s, "(list (getvar \"DWGPREFIX\") (getvar \"DWGTITLED\"))"), "(\"\" 0)");
+    // v07: a drawing not saved yet has the Documents folder (as AutoCAD), never "".
+    let docs = crate::sysvars::documents_folder().unwrap();
+    let docs = format!("{}{}", docs.to_string_lossy().trim_end_matches(std::path::MAIN_SEPARATOR), std::path::MAIN_SEPARATOR);
+    assert_eq!(crate::sysvars::get(&s, "DWGPREFIX"), Some(serde_json::json!(docs)));
+    assert_eq!(ok(&mut s, "(getvar \"DWGTITLED\")"), "0");
     assert_eq!(ok(&mut s, "(list (getvar \"FILEDIA\") (getvar \"CMDECHO\") (getvar \"TILEMODE\"))"), "(1 1 1)");
     assert_eq!(ok(&mut s, "(setvar \"FILEDIA\" 0) (setvar \"CMDECHO\" 0) (getvar \"FILEDIA\")"), "0");
     // Both belong to the session, so they survive a switch to another drawing.
@@ -3279,4 +3283,19 @@ fn a_string_a_ctx_built_in_hands_back_is_charged_once() {
     let n: u64 = ok(&mut s, "(strlen (rtos 1.5 2 2))").parse().unwrap();
     assert_eq!(least_budget(&mut s, "(strlen (rtos 1.5 2 2))"), n);
     ok(&mut s, "(setq b nil c nil)");
+}
+
+/// v07: `vl-catch-all-apply` catches `exit` / `quit` (as AutoCAD), so a routine's error handler
+/// can clean up; other programs and STARTAPP give nil where routines may not start them.
+#[test]
+fn v07_catch_all_exit_and_external_programs() {
+    let mut s = session();
+    assert_eq!(ok(&mut s, "(vl-catch-all-error-p (vl-catch-all-apply '(lambda () (exit)) nil))"), "T");
+    assert_eq!(ok(&mut s, "(vl-catch-all-error-p (vl-catch-all-apply 'quit nil))"), "T");
+    assert_eq!(ok(&mut s, "(progn (vl-catch-all-apply '(lambda () (exit)) nil) 7)"), "7");
+    if !super::com::external_allowed() {
+        assert_eq!(ok(&mut s, "(vlax-get-or-create-object \"Excel.Application\")"), "nil");
+        assert_eq!(ok(&mut s, "(startapp \"notepad\" \"x.txt\")"), "nil");
+    }
+    assert_eq!(ok(&mut s, "(vlax-create-object \"No.Such.Program.Here\")"), "nil");
 }

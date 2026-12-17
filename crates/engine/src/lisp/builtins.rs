@@ -314,6 +314,7 @@ static BUILTINS: &[Builtin] = &[
     pure!("VL-FILE-DIRECTORY-P", system::vl_file_directory_p),
     pure!("VL-DIRECTORY-FILES", system::vl_directory_files),
     pure!("VL-MKDIR", system::vl_mkdir),
+    pure!("STARTAPP", system::startapp),
     pure!("GETENV", system::getenv),
     pure!("SETENV", system::setenv),
     pure!("GETCNAME", system::getcname),

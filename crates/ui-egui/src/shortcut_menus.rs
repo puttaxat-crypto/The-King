@@ -66,7 +66,14 @@ pub fn command_line_entries(app: &CadApp) -> Vec<Vec<Entry>> {
     if !lines.is_empty() {
         groups.push(vec![Entry::Sub { label: "Lines of Command History".into(), children: lines }]);
     }
-    let mut edit = vec![action("Copy History", "cmdline:copy".into(), !app.session.log.is_empty())];
+    // Paste puts the system clipboard's text in the command line (a multi-line paste runs line by
+    // line); Copy copies what is typed, or else the last history line. To copy part of the
+    // history, select it in the history window (F2) and press Ctrl+C.
+    let mut edit = vec![
+        action("Paste", "cmdline:paste".into(), true),
+        action("Copy", "cmdline:copyline".into(), !app.cmd.buffer.is_empty() || !app.session.log.is_empty()),
+        action("Copy History", "cmdline:copy".into(), !app.session.log.is_empty()),
+    ];
     edit.extend(item(app, "ui.cmdline.clear", None));
     groups.push(edit);
     groups
@@ -165,6 +172,14 @@ pub fn choose(app: &mut CadApp, ctx: &egui::Context, id: &str) {
         }
     } else if id == "cmdline:copy" {
         ctx.copy_text(app.session.log.join("\n"));
+    } else if id == "cmdline:copyline" {
+        let text = if app.cmd.buffer.is_empty() { app.session.log.last().cloned().unwrap_or_default() } else { app.cmd.buffer.clone() };
+        ctx.copy_text(text);
+    } else if id == "cmdline:paste" {
+        // The window reads the system clipboard; its text arrives as a `Paste` next frame.
+        app.cmd.focus = true;
+        app.cmd.paste_requested = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
     } else if let Some(rest) = id.strip_prefix("drawing:") {
         let Some((op, index)) = rest.split_once(':') else { return };
         let Ok(index) = index.parse::<usize>() else { return };

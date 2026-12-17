@@ -235,6 +235,7 @@ const METHODS: &[(&str, &str, &str)] = &[
     ("ui.drag", "{x, y, to: [x, y], button?}", "Real press, move and release."),
     ("ui.key", "{key, cmd?, shift?, alt?}", "Synthetic key press."),
     ("ui.text", "{text}", "Synthetic text input."),
+    ("ui.clipboard", "{op: copy|cut|paste, text?}", "Synthetic clipboard key (Ctrl+C / Ctrl+X / Ctrl+V with `text` on the clipboard)."),
     ("ui.set", "UiState fields", "Change UI state: palettes, toolbars, command line, theme…"),
     ("ui.resize", "{width, height}", "Resize the window."),
     ("ui.focus", "", "Activate the native window."),
@@ -495,6 +496,16 @@ fn handle_request(app: &mut CadApp, ctx: &egui::Context, req: &ControlRequest) -
         }
         "ui.text" => {
             app.synthetic.push(egui::Event::Text(s("text").unwrap_or("").to_string()));
+            ok(Value::Null)
+        }
+        "ui.clipboard" => {
+            let e = match s("op").unwrap_or("") {
+                "copy" => egui::Event::Copy,
+                "cut" => egui::Event::Cut,
+                "paste" => egui::Event::Paste(s("text").unwrap_or("").to_string()),
+                _ => return err("op is copy, cut or paste"),
+            };
+            app.synthetic.push(e);
             ok(Value::Null)
         }
         "ui.set" => {

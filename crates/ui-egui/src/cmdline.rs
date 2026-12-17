@@ -48,6 +48,15 @@ pub struct CmdLine {
     ime_generation: u64,
     /// Whether the command line published an IME context last frame.
     ime_on: bool,
+    /// Pasted text not yet fed in: it is typed as if from the keyboard, one input (up to a
+    /// newline, or a space that ends an input) a frame, so a multi-line paste runs line by line.
+    pub paste_queue: String,
+    /// The last press of the pointer was on the command line (its bar or its history), so
+    /// Ctrl+C / Ctrl+X / Ctrl+V act on its text instead of the drawing.
+    pub focus: bool,
+    /// The command line's Paste menu item asked the window for the clipboard; its text goes to
+    /// the command line, whatever it is (unless it is a drawing's).
+    pub paste_requested: bool,
 }
 
 /// The most history lines the command line shows above its bar.
@@ -388,12 +397,79 @@ fn enable_ime(app: &mut CadApp, ctx: &egui::Context) {
 
 /// Handle keyboard input destined for the command line (with nothing or the drawing focused).
 /// While Tools ▸ Shortcuts records a key, every key is the recorder's, drawn later in the pass.
+/// Text pasted at the command line (Ctrl+V while it has focus, or its Paste menu item): queued
+/// and typed in as if from the keyboard ([`pump_paste`]), so each line of a multi-line paste is
+/// entered in turn. Line endings of any system are taken as Enter.
+pub fn paste_text(app: &mut CadApp, text: &str) {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    if text.is_empty() {
+        return;
+    }
+    app.cmd.options = None;
+    app.cmd.paste_queue.push_str(&text);
+}
+
+/// Whether the command line, not the drawing, takes Ctrl+C and Ctrl+X: text is selected in its
+/// history, something is typed in it, or it was clicked last.
+pub fn takes_copy(app: &CadApp, ctx: &egui::Context) -> bool {
+    history_selected(ctx) || !app.cmd.buffer.is_empty() || app.cmd.focus
+}
+
+/// Whether text is selected in the command history (egui copies a selection itself).
+fn history_selected(ctx: &egui::Context) -> bool {
+    ctx.plugin::<egui::text_selection::LabelSelectionState>().lock().has_selection()
+}
+
+/// Ctrl+C (`cut` false) or Ctrl+X at the command line: the selected history text is copied by egui
+/// itself; otherwise what is typed is copied (and, for a cut, cleared).
+pub fn copy_text(app: &mut CadApp, ctx: &egui::Context, cut: bool) {
+    if history_selected(ctx) || app.cmd.buffer.is_empty() {
+        return;
+    }
+    ctx.copy_text(app.cmd.buffer.clone());
+    if cut {
+        app.cmd.clear_entry();
+    }
+}
+
+/// Feed the queued paste: type its characters until a newline, or a space that ends an input
+/// (as typing it would), then enter that input. One input a frame, so the command it starts
+/// shows its next prompt before the next line is read; it waits while a dialog is open.
+fn pump_paste(app: &mut CadApp, ctx: &egui::Context) {
+    if app.cmd.paste_queue.is_empty() {
+        return;
+    }
+    if app.session.dcl_dialog().is_some() || app.ui.dialog.is_some() {
+        ctx.request_repaint_after_secs(0.1);
+        return;
+    }
+    while let Some(c) = app.cmd.paste_queue.chars().next() {
+        app.cmd.paste_queue.drain(..c.len_utf8());
+        let c = if c == '\t' { ' ' } else { c };
+        if c == '\n' || (c == ' ' && !app.session.space_is_text(&app.cmd.buffer)) {
+            app.cmd.note_typing();
+            submit(app);
+            break;
+        }
+        if c.is_control() {
+            continue;
+        }
+        let f = dyn_frame(app);
+        app.cmd.type_text(c.encode_utf8(&mut [0; 4]), f);
+    }
+    app.cmd.note_typing();
+    if !app.cmd.paste_queue.is_empty() {
+        ctx.request_repaint();
+    }
+}
+
 pub fn keyboard(app: &mut CadApp, ctx: &egui::Context) {
     if crate::framework::widget_has_keyboard(ctx) || crate::keys::recording(ctx) {
         app.cmd.preedit.clear();
         app.cmd.ime_on = false;
         return;
     }
+    pump_paste(app, ctx);
     let mut events = ctx.input(|i| i.events.clone());
     // With nothing focused, Escape is the window's cancel, which the runtime keeps out of egui's events.
     if crate::framework::window_cancel_pending(ctx) {
@@ -599,6 +675,7 @@ fn escape_with(app: &mut CadApp, may_cancel_open: bool) {
         return;
     }
     app.paste.cancel();
+    app.cmd.paste_queue.clear();
     app.cmd.clear_entry();
     app.cmd.preedit.clear();
     app.session.cancel();
@@ -873,6 +950,10 @@ fn zones(app: &CadApp, canvas: Rect, bar: Rect) -> Zones {
 fn history(app: &mut CadApp, ui: &mut egui::Ui, canvas: Rect, bar: Rect) {
     let z = zones(app, canvas, bar);
     let resp = ui.interact(z.all, ui.scope_id().with("cmdline"), Sense::click_and_drag());
+    // A press on the command line gives it the clipboard keys; a press anywhere else gives them back.
+    if let Some(o) = ui.input(|i| i.pointer.any_pressed().then(|| i.pointer.press_origin()).flatten()) {
+        app.cmd.focus = z.all.contains(o) || z.window.is_some_and(|w| w.contains(o));
+    }
     let at = resp.hover_pos().or(resp.interact_pointer_pos());
     let on_grip = |p: Pos2| z.grip.contains(p) && z.window.is_none();
     let on_toggle = |p: Pos2| z.chevron.contains(p) || z.lines.is_some_and(|r| r.contains(p));
@@ -906,27 +987,37 @@ fn history(app: &mut CadApp, ui: &mut egui::Ui, canvas: Rect, bar: Rect) {
     }
 }
 
-/// The expanded history: the whole command log, scrollable, newest at the bottom.
-fn history_window(app: &CadApp, ui: &mut egui::Ui, r: Rect) {
+/// The expanded history: the whole command log, scrollable, newest at the bottom. Its lines are
+/// selectable text (drag over them, then Ctrl+C), and keep the command line's right-click menu.
+fn history_window(app: &mut CadApp, ui: &mut egui::Ui, r: Rect) {
     let t = Tokens::get();
     ui.painter().rect_filled(r, 3.0, t.cmd_bg);
     ui.painter().rect_stroke(r, 3.0, Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
     let inner = r.shrink2(vec2(8.0, 3.0));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)));
     child.spacing_mut().item_spacing.y = 0.0;
-    let log = &app.session.log;
+    let log = app.session.log.clone();
+    let mut rows_resp = Vec::new();
     egui::ScrollArea::vertical().id_salt("cmd_history").stick_to_bottom(true).auto_shrink([false, false]).show_rows(
         &mut child,
         LINE_H,
         log.len(),
         |ui, rows| {
             for l in log.get(rows).into_iter().flatten() {
-                let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), LINE_H), Sense::hover());
-                let p = ui.painter().with_clip_rect(row.intersect(ui.clip_rect()));
-                p.text(pos2(row.left(), row.center().y), egui::Align2::LEFT_CENTER, l, crate::theme::small(), t.text_dim);
+                let text = egui::RichText::new(l).font(crate::theme::small()).color(t.text_dim);
+                let resp = ui
+                    .allocate_ui_with_layout(vec2(ui.available_width(), LINE_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.set_min_height(LINE_H);
+                        ui.add(egui::Label::new(text).selectable(true).wrap_mode(egui::TextWrapMode::Extend))
+                    })
+                    .inner;
+                rows_resp.push(resp);
             }
         },
     );
+    for resp in rows_resp {
+        crate::shortcut_menus::attach(app, &resp, crate::shortcut_menus::command_line_entries);
+    }
 }
 
 #[cfg(test)]

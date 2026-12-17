@@ -55,14 +55,20 @@ pub enum ShortcutAction {
 /// come before this window's own.
 pub fn shortcut_actions(app: &mut CadApp, ctx: &egui::Context, fired: Vec<egui::Event>) -> Vec<ShortcutAction> {
     // Each event with its Shift: the fired chords have none, whatever is held by the time this window reads them.
-    let events: Vec<(egui::Event, bool)> = ctx.input(|i| {
+    // The third value: the key press came to this window (not a floating panel's Edit menu).
+    let events: Vec<(egui::Event, bool, bool)> = ctx.input(|i| {
         let own = i.events.iter().filter(|e| matches!(e, egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_)));
-        fired.into_iter().map(|e| (e, false)).chain(own.map(|e| (e.clone(), i.modifiers.shift))).collect()
+        fired.into_iter().map(|e| (e, false, false)).chain(own.map(|e| (e.clone(), i.modifiers.shift, true))).collect()
     });
     let mut out = Vec::new();
-    for (e, shift) in events {
+    for (e, shift, own) in events {
         let paste_cmd = || if shift { "pasteblock" } else { "pasteclip" };
+        // Ctrl+C and Ctrl+X act on the command line's text while it has it (selected history
+        // text, something typed, or a click on it last), not on the drawing.
+        let cmdline_copy = own && !shift && crate::cmdline::takes_copy(app, ctx);
         match e {
+            egui::Event::Copy if cmdline_copy => crate::cmdline::copy_text(app, ctx, false),
+            egui::Event::Cut if cmdline_copy => crate::cmdline::copy_text(app, ctx, true),
             egui::Event::Copy => out.push(ShortcutAction::Command(if shift { "copybase" } else { "copyclip" })),
             egui::Event::Cut => out.push(ShortcutAction::Command("cutclip")),
             egui::Event::Paste(text) => {
@@ -86,8 +92,28 @@ pub fn shortcut_actions(app: &mut CadApp, ctx: &egui::Context, fired: Vec<egui::
                 } else {
                     false
                 };
+                if held.is_none() && answered.is_none() && std::mem::take(&mut app.cmd.paste_requested) {
+                    if is_dxf {
+                        app.session.echo("The clipboard holds drawing objects: use PASTECLIP (Ctrl+V on the drawing) to paste them.");
+                    } else if text.is_empty() {
+                        app.session.echo("The clipboard holds no text.");
+                    } else {
+                        crate::cmdline::paste_text(app, &text);
+                    }
+                    continue;
+                }
                 if held.is_none() && answered.is_some() {
                     continue;
+                }
+                // Ctrl+V of text that is not a drawing's: it goes to the command line, typed as if
+                // from the keyboard (line by line), when the command line has focus, holds typed
+                // text or a command asks for input; and always for plain text that is not a table.
+                if held.is_none() && own && !shift && !is_dxf && !text.is_empty() {
+                    let cmdline = app.cmd.focus || !app.cmd.buffer.is_empty() || app.session.prompting();
+                    if cmdline || !cadcraft_engine::cmd::table::is_tsv_table(&text) {
+                        crate::cmdline::paste_text(app, &text);
+                        continue;
+                    }
                 }
                 if !is_dxf
                     && !shift

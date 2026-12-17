@@ -10,6 +10,7 @@ pub type BlockSlots = HashMap<Handle, (Arc<cadcraft_doc::Entity>, Option<Handle>
 
 pub mod builtins;
 mod curve;
+pub mod dcl;
 mod drawing;
 pub mod eval;
 pub mod input;
@@ -72,6 +73,11 @@ pub struct Env {
     /// A block definition `entmake` has begun (a BLOCK list) and not yet ended (ENDBLK): the
     /// entities made meanwhile go into it, numbered when it ends.
     pub pending_block: Option<(cadcraft_doc::Block, Vec<cadcraft_doc::Entity>)>,
+    /// A heavy POLYLINE `entmake` has begun and not yet ended (SEQEND): its header list (layer,
+    /// colour…), whether it is closed, and the VERTEX points made so far.
+    pub pending_polyline: Option<(Value, bool, Vec<cadcraft_geom::Vec3>)>,
+    /// DCL dialogs: loaded files and the dialogs open.
+    pub dcl: dcl::DclState,
     /// Entity names of non-graphic objects (dictionaries, table records, layouts).
     pub(crate) objects: objects::Names,
     /// The command history's length after LISP last printed a line: when something else wrote since
@@ -97,6 +103,8 @@ impl Default for Env {
             block_next: None,
             tblnext: HashMap::new(),
             pending_block: None,
+            pending_polyline: None,
+            dcl: dcl::DclState::default(),
             objects: objects::Names::default(),
             printed_at: None,
             regapps: std::collections::BTreeSet::new(),
@@ -537,6 +545,31 @@ impl Session {
                     self.lisp.run = Some(run);
                     return;
                 }
+                Outcome::Wait(Need::Dialog) => {
+                    // A dialog waits for a press: the interface gives it ([`Session::dcl_event`]);
+                    // without one, the scripted events, then Cancel.
+                    let headless = run.blocking || !self.lisp.frames;
+                    let mut given = false;
+                    if let Some(env) = self.lisp.envs.get_mut(&uid) {
+                        if let Some(ev) = env.dcl.next_scripted() {
+                            env.dcl.give(Some(ev));
+                            given = true;
+                        } else if headless {
+                            env.dcl.give(None);
+                            given = true;
+                        }
+                    } else {
+                        given = true;
+                    }
+                    if given {
+                        run.machine.resume(Value::Nil);
+                        self.lisp.run = Some(run);
+                        continue;
+                    }
+                    run.waiting = Some(Need::Dialog);
+                    self.lisp.run = Some(run);
+                    return;
+                }
                 Outcome::Wait(Need::Get(req)) => {
                     let (req, given) = self.lisp_supplied(&mut run.inputs, req);
                     if let Some(v) = given {
@@ -793,6 +826,36 @@ impl Session {
             }
         }
         true
+    }
+
+    /// The dialog a routine waits on (`start_dialog`), if any.
+    pub fn dcl_dialog(&self) -> Option<&dcl::Dialog> {
+        let r = self.lisp.run.as_ref()?;
+        if !matches!(r.waiting, Some(Need::Dialog)) {
+            return None;
+        }
+        self.lisp.envs.get(&r.uid)?.dcl.top()
+    }
+
+    /// Change a tile's value in the open dialog without running its action (typing in an edit box).
+    pub fn dcl_set_value(&mut self, key: &str, value: &str) {
+        let Some(uid) = self.lisp.run.as_ref().filter(|r| matches!(r.waiting, Some(Need::Dialog))).map(|r| r.uid) else { return };
+        if let Some(d) = self.lisp.envs.get_mut(&uid).and_then(|e| e.dcl.top_mut()) {
+            d.set_value(key, value);
+        }
+    }
+
+    /// The user pressed a tile of the open dialog (`value`: its new value), or closed it (`None`).
+    pub fn dcl_event(&mut self, ev: Option<dcl::DclEvent>) {
+        let Some(uid) = self.lisp.run.as_ref().filter(|r| matches!(r.waiting, Some(Need::Dialog))).map(|r| r.uid) else { return };
+        if let Some(env) = self.lisp.envs.get_mut(&uid) {
+            env.dcl.give(ev);
+        }
+        if let Some(r) = self.lisp.run.as_mut() {
+            r.waiting = None;
+            r.machine.resume(Value::Nil);
+        }
+        self.lisp_drive();
     }
 
     /// After the running command took an input: a routine paused for it carries on.

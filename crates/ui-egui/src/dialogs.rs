@@ -22,6 +22,7 @@ pub fn build_version() -> &'static str {
 }
 
 pub fn show(app: &mut CadApp, ctx: &egui::Context) {
+    crate::dcldlg::show(app, ctx);
     crate::mtext_editor::show(app, ctx);
     crate::attentry::show(app, ctx);
     crate::line_editor::show(app, ctx);

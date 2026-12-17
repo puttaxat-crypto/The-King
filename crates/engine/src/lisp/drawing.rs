@@ -980,6 +980,23 @@ pub fn entmake(ctx: &mut Ctx<'_>, a: Vec<Value>) -> Result<Flow, LispError> {
     match list_to_groups(list) {
         Ok((k, tags)) if k == "BLOCK" => return Ok(Flow::Value(begin_block(ctx, list, &tags))),
         Ok((k, _)) if k == "ENDBLK" => return Ok(Flow::Value(end_block(ctx))),
+        Ok((k, tags)) if k == "LAYER" => return Ok(Flow::Value(make_layer(ctx, list, &tags))),
+        Ok((k, tags)) if k == "POLYLINE" => {
+            let flags = tags.iter().find(|t| t.code == 70).map(Tag::i64).unwrap_or(0);
+            ctx.env.pending_polyline = Some((list.clone(), flags & 1 != 0, Vec::new()));
+            return Ok(Flow::Value(list.clone()));
+        }
+        Ok((k, tags)) if k == "VERTEX" => {
+            let g = |c: i32| tags.iter().find(|t| t.code == c).map(Tag::f64).unwrap_or(0.0);
+            let p = cadcraft_geom::Vec3::new(g(10), g(20), g(30));
+            let Some((_, _, pts)) = ctx.env.pending_polyline.as_mut() else { return Ok(Flow::Value(Value::Nil)) };
+            if !p.is_finite() || pts.len() >= 1_000_000 {
+                return Ok(Flow::Value(Value::Nil));
+            }
+            pts.push(p);
+            return Ok(Flow::Value(list.clone()));
+        }
+        Ok((k, _)) if k == "SEQEND" => return end_polyline(ctx),
         _ => {}
     }
     let (_, common, kind, _) = match entity_from_list(ctx, list) {
@@ -1003,6 +1020,70 @@ pub fn entmake(ctx: &mut Ctx<'_>, a: Vec<Value>) -> Result<Flow, LispError> {
         Ok(_) => {
             ctx.s.touch();
             Ok(Flow::Value(list.clone()))
+        }
+        Err(_) => Ok(Flow::Value(Value::Nil)),
+    }
+}
+
+/// `entmake` of a LAYER list (2 name, 62 colour, 420 true colour, 6 linetype, 70 flags): add the
+/// layer, or nil when one of that name exists or the name is empty.
+fn make_layer(ctx: &mut Ctx<'_>, list: &Value, tags: &[Tag]) -> Value {
+    let group = |code: i32| tags.iter().find(|t| t.code == code);
+    let name = group(2).map(|t| t.str().trim().to_string()).unwrap_or_default();
+    let Ok(d) = ctx.s.doc_mut() else { return Value::Nil };
+    if name.is_empty() || d.layer(&name).is_some() {
+        return Value::Nil;
+    }
+    let mut l = cadcraft_doc::Layer::new(&name);
+    if let Some(c) = group(62).map(Tag::i64) {
+        let aci = c.unsigned_abs().clamp(1, 255) as u8;
+        l.color = cadcraft_color::Color::Index(aci);
+        l.on = c >= 0;
+    }
+    if let Some(rgb) = group(420).map(Tag::i64) {
+        l.color = cadcraft_color::Color::True(cadcraft_color::Rgb::from_u32(rgb as u32));
+    }
+    if let Some(lt) = group(6).map(|t| t.str().trim().to_string()).filter(|s| !s.is_empty()) {
+        l.linetype = lt;
+    }
+    let flags = group(70).map(Tag::i64).unwrap_or(0);
+    l.frozen = flags & 1 != 0;
+    l.locked = flags & 4 != 0;
+    d.layers.push(l);
+    ctx.s.touch();
+    list.clone()
+}
+
+/// `entmake` of a SEQEND list after a POLYLINE and its VERTEX lists: add the 3D polyline, with
+/// the header's layer and colour. nil without a POLYLINE begun or with fewer than two vertices.
+fn end_polyline(ctx: &mut Ctx<'_>) -> Result<Flow, LispError> {
+    let Some((header, closed, pts)) = ctx.env.pending_polyline.take() else { return Ok(Flow::Value(Value::Nil)) };
+    if pts.len() < 2 {
+        return Ok(Flow::Value(Value::Nil));
+    }
+    // The header's common properties, read as those of a LINE with the same groups.
+    let items: Vec<Value> = header
+        .iter()
+        .filter(|it| !matches!(it, Value::Cons(c) if matches!(c.car, Value::Int(0) | Value::Int(10) | Value::Int(11) | Value::Int(66) | Value::Int(70))))
+        .collect();
+    let mut line = vec![Value::cons(Value::Int(0), Value::str("LINE"))];
+    line.extend(items);
+    let pt = |p: cadcraft_geom::Vec3| Value::list(vec![Value::Real(p.x), Value::Real(p.y), Value::Real(p.z)]);
+    line.push(Value::cons(Value::Int(10), pt(pts[0])));
+    line.push(Value::cons(Value::Int(11), pt(pts[1])));
+    let Ok((_, common, _, _)) = entity_from_list(ctx, &Value::list(line)) else { return Ok(Flow::Value(Value::Nil)) };
+    let kind = cadcraft_doc::EntityKind::Polyline3d(cadcraft_doc::Polyline3d { points: pts, closed });
+    if let Some((_, ents)) = ctx.env.pending_block.as_mut() {
+        ents.push(Entity { handle: Handle(0), common, kind });
+        return Ok(Flow::Value(Value::list(vec![Value::cons(Value::Int(0), Value::str("SEQEND"))])));
+    }
+    let space = ctx.s.space();
+    let Ok(d) = ctx.s.doc_mut() else { return Ok(Flow::Value(Value::Nil)) };
+    d.ensure_layer(&common.layer);
+    match d.add(&space, common, kind) {
+        Ok(_) => {
+            ctx.s.touch();
+            Ok(Flow::Value(Value::list(vec![Value::cons(Value::Int(0), Value::str("SEQEND"))])))
         }
         Err(_) => Ok(Flow::Value(Value::Nil)),
     }
@@ -1251,6 +1332,35 @@ fn block_slots(ctx: &mut Ctx<'_>) -> Arc<BlockSlots> {
     let m = Arc::new(m);
     ctx.env.block_next = Some((key, m.clone()));
     m
+}
+
+/// `(layoutlist)`: the names of the drawing's paper space layouts, in tab order.
+pub fn layoutlist(ctx: &mut Ctx<'_>, a: Vec<Value>) -> Result<Flow, LispError> {
+    arity(&a, 0, 0)?;
+    let Ok(d) = ctx.s.doc() else { return Ok(Flow::Value(Value::Nil)) };
+    let mut ls: Vec<(u32, String)> = d.layouts.iter().filter(|l| !l.name.eq_ignore_ascii_case("Model")).map(|l| (l.tab_order, l.name.clone())).collect();
+    ls.sort();
+    Ok(Flow::Value(Value::list(ls.into_iter().map(|(_, n)| Value::str(&n)).collect::<Vec<_>>())))
+}
+
+/// `(menucmd "M=…")`: only the DIESEL `$(edtime,$(getvar,date),FORMAT)` form is evaluated, as
+/// today's local date with DD, MO, YYYY/YY, HH, MM and SS; any other string gives nil.
+pub fn menucmd(_ctx: &mut Ctx<'_>, a: Vec<Value>) -> Result<Flow, LispError> {
+    arity(&a, 1, 1)?;
+    let Value::Str(s) = &a[0] else { return Ok(Flow::Value(Value::Nil)) };
+    let low = s.to_ascii_lowercase();
+    let Some(i) = low.find("edtime,$(getvar,date),") else { return Ok(Flow::Value(Value::Nil)) };
+    let fmt: String = s[i + "edtime,$(getvar,date),".len()..].trim_end_matches(')').to_string();
+    let now = chrono::Local::now();
+    let out = fmt
+        .replace("YYYY", &now.format("%Y").to_string())
+        .replace("YY", &now.format("%y").to_string())
+        .replace("DD", &now.format("%d").to_string())
+        .replace("MO", &now.format("%m").to_string())
+        .replace("HH", &now.format("%H").to_string())
+        .replace("MM", &now.format("%M").to_string())
+        .replace("SS", &now.format("%S").to_string());
+    Ok(Flow::Value(Value::str(&out)))
 }
 
 pub fn entlast(ctx: &mut Ctx<'_>, a: Vec<Value>) -> Result<Flow, LispError> {

@@ -158,6 +158,8 @@ pub enum Need {
     Pause,
     /// The step budget ran out: let the interface draw a frame, then carry on.
     Yield,
+    /// `start_dialog`: the open dialog waits for the user's next press.
+    Dialog,
 }
 
 /// How a run ended.

@@ -34,6 +34,7 @@ pub mod cmdline;
 pub mod context_menu;
 pub mod control;
 pub mod credits;
+mod dcldlg;
 pub mod dialogs;
 pub mod docking;
 mod drawing_fonts;

@@ -24,6 +24,7 @@ pub mod raster;
 mod text;
 mod tolerance;
 pub mod units;
+pub mod view3d;
 mod wide;
 
 use cadcraft_color::{Color, Rgb};
@@ -36,6 +37,7 @@ pub use fill::triangulate_evenodd;
 pub use hatch::{fill_loop_indices as hatch_fill_loop_indices, fill_loops as hatch_fill_loops, pattern_swatch, probe as hatch_loop_probe};
 pub use paper::{PAPER_SIZES, PaperSize, Sheet, paper_size, sheet};
 pub use tolerance::{gdt_points, tolerance_in};
+pub use view3d::{Preset as ViewPreset, View3d, project_model};
 
 /// A resolved colour: its RGB, whether it is colour 7, and its index colour (0 = a true
 /// colour), which picks the style of a colour-dependent plot style table.

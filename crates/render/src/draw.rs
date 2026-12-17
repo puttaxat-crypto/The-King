@@ -30,6 +30,24 @@ pub(crate) fn entity(b: &mut Builder, ctx: &Ctx, e: &Entity) {
         b.list.truncated = true;
         return;
     }
+    // A 3D view draws top-level objects of model space projected onto the view plane.
+    if ctx.depth == 0
+        && ctx.top != VIEWPORT_CONTENT
+        && let Some(v) = b.opts.view3d.filter(|v| !v.is_plan())
+    {
+        match crate::view3d::project_entity(e, &v) {
+            crate::view3d::Projected::Planar(m) => {
+                let mut c = ctx.clone();
+                c.xf = ctx.xf.then_before(m);
+                return entity_projected(b, &c, e);
+            }
+            crate::view3d::Projected::Copy(p) => return entity_projected(b, ctx, &p),
+        }
+    }
+    entity_projected(b, ctx, e)
+}
+
+fn entity_projected(b: &mut Builder, ctx: &Ctx, e: &Entity) {
     // The entity's named plot style and transparency (set by `entity_parts`), for everything it
     // draws (block contents set their own).
     let (saved, saved_transparency) = (b.named, b.transparency);

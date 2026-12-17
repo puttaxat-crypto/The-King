@@ -6,9 +6,10 @@
 //! start a selection window in the drawing). What the overlays do goes through commands:
 //! `zoom.extents` (Top face, Home), `ui.toggle.viewcube`, `ui.toggle.ucsicon`, `ucs`.
 //!
-//! CADCraft's model view is a 2D plan view: there is no view twist and no 3D view direction yet,
-//! so the compass ring explains that instead of rotating. The UCS menu lists World and the
-//! drawing's named UCSs.
+//! The cube turns model space's 3D view (`view3d.*` commands): the face is the Top view, its
+//! corners the isometric views (SW, SE, NE, NW), the compass letters the side views (N = Back,
+//! S = Front, E = Right, W = Left), and dragging the face or the ring orbits. The UCS menu lists
+//! World and the drawing's named UCSs.
 
 use egui::{Color32, CursorIcon, Pos2, Rect, Sense, Stroke, pos2, vec2};
 use serde_json::json;
@@ -16,8 +17,32 @@ use serde_json::json;
 use crate::CadApp;
 use crate::theme::Tokens;
 
-/// Shown when the compass ring is clicked or dragged.
-pub const NO_TWIST: &str = "ViewCube: rotating the view needs a view twist, which the 2D plan view doesn't support yet.";
+use cadcraft_render::ViewPreset;
+
+/// The command that shows a preset view and fits the drawing in it.
+fn preset_cmd(p: ViewPreset) -> &'static str {
+    match p {
+        ViewPreset::Top => "view3d.top",
+        ViewPreset::Bottom => "view3d.bottom",
+        ViewPreset::Front => "view3d.front",
+        ViewPreset::Back => "view3d.back",
+        ViewPreset::Left => "view3d.left",
+        ViewPreset::Right => "view3d.right",
+        ViewPreset::SwIso => "view3d.swiso",
+        ViewPreset::SeIso => "view3d.seiso",
+        ViewPreset::NeIso => "view3d.neiso",
+        ViewPreset::NwIso => "view3d.nwiso",
+    }
+}
+
+/// The preset the current view is, if it is one ("Top" in the plan view).
+fn current_preset(app: &CadApp) -> Option<ViewPreset> {
+    let Some(v) = app.session.view3d() else { return Some(ViewPreset::Top) };
+    ViewPreset::ALL.into_iter().find(|p| {
+        let q = p.view();
+        (q.direction() - v.direction()).len() < 1e-6
+    })
+}
 
 /// Where the ViewCube's parts are on the canvas.
 #[derive(Clone, Copy, Debug)]
@@ -52,11 +77,44 @@ impl Layout {
         if self.home.contains(p) {
             return Some(Part::Home);
         }
+        for (i, c) in self.corners().iter().enumerate() {
+            if c.contains(p) {
+                return Some(Part::Corner(i as u8));
+            }
+        }
         if self.face.contains(p) {
             return Some(Part::Face);
         }
         let d = p.distance(self.center);
         ((self.ring - 10.0..=self.ring + 10.0).contains(&d)).then_some(Part::Ring)
+    }
+
+    /// The face's corner buttons: NW, NE, SW, SE (the isometric views from those sides).
+    pub fn corners(&self) -> [Rect; 4] {
+        let s = vec2(13.0, 13.0);
+        [self.face.left_top(), self.face.right_top(), self.face.left_bottom(), self.face.right_bottom()].map(|c| Rect::from_center_size(c, s))
+    }
+}
+
+/// The isometric view of corner `i` of [`Layout::corners`].
+fn corner_preset(i: u8) -> ViewPreset {
+    match i {
+        0 => ViewPreset::NwIso,
+        1 => ViewPreset::NeIso,
+        2 => ViewPreset::SwIso,
+        _ => ViewPreset::SeIso,
+    }
+}
+
+/// The side view of the compass letter nearest `p` on the ring.
+fn ring_preset(l: &Layout, p: Pos2) -> ViewPreset {
+    let d = p - l.center;
+    if d.y.abs() >= d.x.abs() {
+        if d.y < 0.0 { ViewPreset::Back } else { ViewPreset::Front }
+    } else if d.x > 0.0 {
+        ViewPreset::Right
+    } else {
+        ViewPreset::Left
     }
 }
 
@@ -65,14 +123,20 @@ pub enum Part {
     Face,
     Home,
     Ring,
+    /// A corner of the face: 0 NW, 1 NE, 2 SW, 3 SE.
+    Corner(u8),
 }
 
 impl Part {
     fn tip(self) -> &'static str {
         match self {
-            Part::Face => "Top: plan view of the drawing (zoom extents)",
+            Part::Face => "Top view (plan); drag to orbit",
             Part::Home => "Home: zoom to the drawing extents",
-            Part::Ring => "Compass: view rotation isn't available in the 2D plan view yet",
+            Part::Ring => "N Back, S Front, E Right, W Left view; drag to turn",
+            Part::Corner(0) => "NW isometric view",
+            Part::Corner(1) => "NE isometric view",
+            Part::Corner(2) => "SW isometric view",
+            Part::Corner(_) => "SE isometric view",
         }
     }
 }
@@ -97,7 +161,14 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui, l: &Layout) {
     let face_col = if part == Some(Part::Face) { Color32::from_rgb(0xb8, 0xbc, 0xc2) } else { Color32::from_rgb(0x9a, 0x9e, 0xa4) };
     p.rect_filled(l.face, 2.0, face_col);
     p.rect_stroke(l.face, 2.0, Stroke::new(1.0, Color32::from_rgb(0x6c, 0x70, 0x76)), egui::StrokeKind::Inside);
-    p.text(c, egui::Align2::CENTER_CENTER, crate::tl!("TOP"), egui::FontId::proportional(13.0), Color32::from_rgb(0x50, 0x54, 0x5a));
+    let label = current_preset(app).map_or_else(|| "3D".to_string(), |p| p.name().to_ascii_uppercase());
+    let label = label.replace("ISO", "");
+    p.text(c, egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(13.0), Color32::from_rgb(0x50, 0x54, 0x5a));
+    for (i, r) in l.corners().iter().enumerate() {
+        let hot = part == Some(Part::Corner(i as u8));
+        let col = if hot { Color32::from_rgb(0x7a, 0xa6, 0xe0) } else { Color32::from_rgb(0x70, 0x76, 0x7e) };
+        p.rect_filled(r.shrink(2.0), 1.0, col);
+    }
     paint_home(&p, l.home, part == Some(Part::Home));
 
     let resp = match part {
@@ -107,18 +178,37 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui, l: &Layout) {
     let pressed_on = resp.interact_pointer_pos().and_then(|o| l.part_at(o));
     if resp.clicked() {
         match pressed_on {
-            Some(Part::Face | Part::Home) => {
+            Some(Part::Face) => menu_action(app, preset_cmd(ViewPreset::Top), json!({})),
+            Some(Part::Home) => {
                 let _ = app.run("zoom.extents", json!({}));
             }
-            Some(Part::Ring) => app.session.echo(NO_TWIST),
+            Some(Part::Corner(i)) => menu_action(app, preset_cmd(corner_preset(i)), json!({})),
+            Some(Part::Ring) => {
+                if let Some(at) = resp.interact_pointer_pos() {
+                    menu_action(app, preset_cmd(ring_preset(l, at)), json!({}));
+                }
+            }
             None => {}
         }
     }
-    if resp.drag_started() && pressed_on == Some(Part::Ring) {
-        app.session.echo(NO_TWIST);
+    // Dragging the face orbits freely; dragging the ring only turns about the vertical.
+    if resp.dragged() && matches!(pressed_on, Some(Part::Face | Part::Ring | Part::Corner(_))) {
+        let d = resp.drag_delta();
+        let dy = if pressed_on == Some(Part::Ring) { 0.0 } else { f64::from(d.y) };
+        if let Err(e) = app.session.orbit_by(f64::from(d.x), dy) {
+            app.session.echo(e.to_string());
+        }
     }
     let mut action = None;
     resp.context_menu(|ui| {
+        ui.menu_button("3D Views", |ui| {
+            for p in ViewPreset::ALL {
+                if ui.button(p.name()).clicked() {
+                    action = Some((preset_cmd(p), json!({})));
+                    ui.close();
+                }
+            }
+        });
         if ui.button("Home").clicked() {
             action = Some(("zoom.extents", json!({})));
             ui.close();
@@ -404,11 +494,15 @@ mod tests {
         let _ = app.run("zoom.in", json!({}));
         click(&mut app, &ctx, l.home.center(), egui::PointerButton::Primary);
         assert_eq!(view(&app), fitted, "Home zooms to extents");
-        // The ring explains that the 2D view can't rotate, and doesn't touch the drawing.
+        // N on the ring shows the Back view, a corner the isometric view; neither touches the drawing.
         click(&mut app, &ctx, l.center + vec2(0.0, -l.ring), egui::PointerButton::Primary);
-        assert_eq!(app.session.log.last().map(String::as_str), Some(NO_TWIST));
+        assert_eq!(current_preset(&app), Some(ViewPreset::Back), "{:?}", app.session.log);
         assert!(app.session.pending_window.is_none());
-        assert_eq!(view(&app), fitted);
+        click(&mut app, &ctx, l.corners()[2].center(), egui::PointerButton::Primary);
+        assert_eq!(current_preset(&app), Some(ViewPreset::SwIso));
+        click(&mut app, &ctx, l.center, egui::PointerButton::Primary);
+        assert_eq!(current_preset(&app), Some(ViewPreset::Top));
+        assert_eq!(view(&app), fitted, "back to the plan view, fitted");
         // A click in the drawing still reaches the drawing.
         let empty = canvas(&app).center() + vec2(0.0, -300.0);
         click(&mut app, &ctx, empty, egui::PointerButton::Primary);

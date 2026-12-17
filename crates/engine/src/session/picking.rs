@@ -37,7 +37,7 @@ impl Session {
         let pickadd = self.settings.pickadd;
         if let Some(pw) = self.pending_window.take() {
             let crossing = self.window_is_crossing(pw.corner, p);
-            let hs = select::select_window_in(self.doc()?, &space, self.viewport_frozen(), Bounds2::new(pw.corner, p), crossing);
+            let hs = select::select_window_in(&*self.pick_doc()?, &space, self.viewport_frozen(), Bounds2::new(pw.corner, p), crossing);
             let hs = cmd::groups::expand(self, hs);
             let mut sel = if pickadd || shift { self.stored_selection() } else { Vec::new() };
             if shift && pickadd {
@@ -49,7 +49,7 @@ impl Session {
             return Ok(());
         }
         let ap = self.pixel_size() * self.settings.pickbox.max(1.0) * 1.5;
-        match select::pick_in(self.doc()?, &space, self.viewport_frozen(), p, ap) {
+        match select::pick_in(&*self.pick_doc()?, &space, self.viewport_frozen(), p, ap) {
             Some(h) => self.idle_pick(h, shift),
             None => self.pending_window = Some(PendingWindow { corner: p, during_command: false }),
         }
@@ -98,7 +98,7 @@ impl Session {
             return Vec::new();
         }
         let ap = self.pixel_size() * self.settings.pickbox.max(1.0) * 1.5;
-        self.doc().map(|d| select::pick_all_in(d, &self.space(), self.viewport_frozen(), p, ap)).unwrap_or_default()
+        self.pick_doc().map(|d| select::pick_all_in(&d, &self.space(), self.viewport_frozen(), p, ap)).unwrap_or_default()
     }
 
     /// Whether selection cycling marks `p` with its badge (SELECTIONCYCLING 1 or 2): overlapping
@@ -177,6 +177,12 @@ impl Session {
         }
         // The viewport shows model space only: its frozen layers hide nothing on the sheet.
         let frozen = if *space == Space::Model { self.viewport_frozen() } else { &[] };
+        // In a 3D view the point lies on the XY plane ([`Session::screen_point`]): the pick
+        // looks where it shows on screen, among the objects as the view shows them.
+        if *space == Space::Model && self.view3d().is_some() {
+            let pd = self.pick_doc()?;
+            return Ok(select::pick_in(&pd, space, frozen, self.view_point(p.to3(0.0)), aperture));
+        }
         Ok(select::pick_in(d, space, frozen, p, aperture))
     }
 }

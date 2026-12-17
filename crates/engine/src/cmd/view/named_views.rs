@@ -92,8 +92,19 @@ fn run_view(s: &mut Session, p: &Value) -> Result<Value> {
             }
             Ok(json!({ "layerSnapshot": s.settings.view_layer_snapshot }))
         }
-        "orthographic" | "o" => Err(EngineError::Other("Orthographic views are not available yet: CADCraft views are 2D.".into())),
-        _ => Err(bad("view", "option must be save, window, restore, delete, list or settings")),
+        "orthographic" | "o" => {
+            let name = str_param(p, "name").unwrap_or("top");
+            let pr = cadcraft_render::ViewPreset::parse(name).ok_or_else(|| bad("view", "`name` must be top, bottom, front, back, left, right, swiso, seiso, neiso or nwiso"))?;
+            s.set_view3d(pr.view(), true)?;
+            Ok(json!({ "preset": pr.name() }))
+        }
+        o => match cadcraft_render::ViewPreset::parse(o) {
+            Some(pr) if o.trim_start_matches(['_', '-']).len() >= 3 => {
+                s.set_view3d(pr.view(), true)?;
+                Ok(json!({ "preset": pr.name() }))
+            }
+            _ => Err(bad("view", "option must be save, window, restore, delete, list, settings, orthographic or a view (top, front, swiso …)")),
+        },
     }
 }
 
@@ -257,6 +268,7 @@ enum Stage {
     WindowSecond(Vec2),
     Settings,
     Snapshot,
+    Ortho,
 }
 
 /// -VIEW: "Enter an option [?/Delete/Orthographic/Restore/Save/sEttings/Window]:".
@@ -284,6 +296,7 @@ impl Interactive for ViewM {
     fn prompt(&self, s: &Session) -> Prompt {
         match self.stage {
             Stage::Main => Prompt::new("Enter an option", Accept::TEXT).kw(&["?", "Delete", "Orthographic", "Restore", "Save", "sEttings", "Window"]),
+            Stage::Ortho => Prompt::new("Enter an option", Accept::TEXT).kw(&["Top", "Bottom", "Front", "BAck", "Left", "Right", "SWiso", "SEiso", "NEiso", "NWiso"]).default("Top"),
             Stage::List => Prompt::new("Enter view name(s) to list", Accept::TEXT).default("*"),
             Stage::Delete => Prompt::new("Enter view name(s) to delete", Accept::TEXT),
             Stage::Restore => Prompt::new("Enter view name to restore", Accept::TEXT),
@@ -314,13 +327,25 @@ impl Interactive for ViewM {
                     "save" | "s" => Stage::Save,
                     "window" | "w" => Stage::WindowName,
                     "settings" | "e" => Stage::Settings,
-                    "orthographic" | "o" => {
-                        s.echo("Orthographic views are not available yet: CADCraft views are 2D.");
-                        return Ok(Step::Done);
-                    }
-                    _ => return Err(EngineError::Other("Invalid option keyword.".into())),
+                    "orthographic" | "o" => Stage::Ortho,
+                    // AutoCAD's -VIEW also takes a view's name here: _top, _swiso …
+                    o => match cadcraft_render::ViewPreset::parse(o) {
+                        Some(pr) if o.trim_start_matches(['_', '-']).len() >= 3 => {
+                            s.set_view3d(pr.view(), true)?;
+                            s.echo("Regenerating model.");
+                            return Ok(Step::Done);
+                        }
+                        _ => return Err(EngineError::Other("Invalid option keyword.".into())),
+                    },
                 };
                 Ok(Step::Continue)
+            }
+            Stage::Ortho => {
+                let t = text.filter(|t| !t.is_empty()).unwrap_or_else(|| "top".into());
+                let pr = cadcraft_render::ViewPreset::parse(&t).ok_or_else(|| EngineError::Other("Invalid option keyword.".into()))?;
+                s.set_view3d(pr.view(), true)?;
+                s.echo("Regenerating model.");
+                Ok(Step::Done)
             }
             Stage::List => {
                 let names = text.filter(|t| !t.is_empty()).unwrap_or_else(|| "*".into());

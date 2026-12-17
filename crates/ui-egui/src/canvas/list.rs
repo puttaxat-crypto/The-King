@@ -92,10 +92,14 @@ pub(super) fn ensure_list(app: &mut CadApp, xf: &Xf, views: &[(Bounds2, f64)], c
     // contents stay in the list, which then follows its view: realtime navigation changes it
     // without a new revision.
     let split = split_viewport(st, stencil_clip(app)).map(|(h, ..)| h);
+    // A 3D view of model space (VPOINT, 3D Views, 3DORBIT) draws everything projected: turning it
+    // changes the list without a new revision.
+    let view3d = app.session.view3d();
     let vp_view = {
         use std::hash::{Hash, Hasher};
         let mut s = std::collections::hash_map::DefaultHasher::new();
         split.hash(&mut s);
+        view3d.map(|v| (v.azimuth.to_bits(), v.elevation.to_bits())).hash(&mut s);
         if split.is_none()
             && let Some((h, vp)) = st.active_viewport()
         {
@@ -149,11 +153,13 @@ pub(super) fn ensure_list(app: &mut CadApp, xf: &Xf, views: &[(Bounds2, f64)], c
         lineweights: lwdisplay,
         view_height: st.paper_view().height,
         plot_style_table: None,
-        view: build_window(views),
+        // The window is in world coordinates: a 3D view draws the whole drawing.
+        view: if view3d.is_some() { None } else { build_window(views) },
         transparency: app.session.settings.transparency_display,
         on_screen: true,
         skip_viewport: split,
         cancel: None,
+        view3d,
     };
     if view_only {
         let t = Tokens::get();

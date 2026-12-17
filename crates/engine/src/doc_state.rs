@@ -42,6 +42,9 @@ pub struct DocState {
     pub mspace: Option<Handle>,
     pub views: Vec<(Space, View)>,
     pub view_history: Vec<View>,
+    /// The 3D viewing direction of model space (VPOINT, -VIEW presets, 3DORBIT); None or a plan
+    /// direction is the plan view. Only model space outside layout viewports uses it.
+    pub view3d: Option<cadcraft_render::View3d>,
     pub uid: u64,
     /// The drawing is saved as binary DXF (it was opened from one, or last saved as one).
     pub binary_dxf: bool,
@@ -95,6 +98,7 @@ impl DocState {
             mspace: None,
             views: Vec::new(),
             view_history: Vec::new(),
+            view3d: None,
             uid: NEXT_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             binary_dxf: false,
             block_edit: None,

@@ -13,6 +13,7 @@ use crate::{Accept, Input, Interactive, Prompt, Result, Session, Step, View};
 
 mod dview;
 mod named_views;
+mod view3d;
 mod vports;
 
 pub(super) use vports::{config_names, config_tiles, model_vports, tile_model};
@@ -114,12 +115,16 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("layout.set", "Switch Layout", run_layout_set).params("{name: \"Model\" | layout name}").noundo(),
     ];
     v.extend(named_views::specs());
+    v.extend(view3d::specs());
     v.extend(vports::specs());
     v
 }
 
 fn ext_bounds(s: &Session) -> Result<Bounds2> {
     let space = s.space();
+    if space == Space::Model && s.view3d().is_some() {
+        return Ok(s.pick_doc()?.extents(&space));
+    }
     Ok(s.doc()?.extents(&space))
 }
 

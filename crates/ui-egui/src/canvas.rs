@@ -352,6 +352,11 @@ fn navigate_canvas(app: &mut CadApp, ui: &mut egui::Ui, nav: &Navigation<'_>) ->
     // current tile pans it: the canvas response covers every tile, and a drag from another one
     // would move this one's view.
     let pressed_here = ui.input(|i| i.pointer.press_origin()).is_some_and(|at| nav.rect.contains(at));
+    // 3DORBIT: a left drag turns the view.
+    if pressed_here && nav.response.dragged_by(egui::PointerButton::Primary) && app.session.orbit_active() {
+        let d = nav.response.drag_delta();
+        let _ = app.session.orbit_by(f64::from(d.x), f64::from(d.y));
+    }
     if pressed_here && nav.response.dragged_by(egui::PointerButton::Primary) && app.session.realtime_pan_active() {
         let d = nav.response.drag_delta();
         let _ = app.session.realtime_pan(f64::from(d.x), f64::from(d.y));
@@ -413,7 +418,14 @@ fn handle_button_navigation(app: &mut CadApp, nav: &Navigation<'_>, inside: bool
         && (app.canvas.pan_last.is_some() || (middle_pressed && inside))
         && let Some(at) = p.hover_pos
     {
-        if let Some(last) = app.canvas.pan_last {
+        let shift = nav.response.ctx.input(|i| i.modifiers.shift);
+        if let Some(last) = app.canvas.pan_last
+            && shift
+        {
+            // Shift + middle drag: orbit the 3D view, as in AutoCAD.
+            let delta = at - last;
+            let _ = app.session.orbit_by(f64::from(delta.x), f64::from(delta.y));
+        } else if let Some(last) = app.canvas.pan_last {
             let delta = at - last;
             if let Ok(st) = app.session.state_mut() {
                 let view = st.view();
@@ -959,7 +971,7 @@ fn handle_presses(app: &mut CadApp, ui: &egui::Ui, context: &PressContext) -> bo
                 // PICKDRAG off: a window takes two clicks, a drag doesn't close it (#1032).
                 if app.session.settings.pickdrag && p.released_as_drag(pos, now) && p.opened_window && app.session.pending_window.is_some() {
                     let end = xf.to_world(pos);
-                    let done = if app.session.prompting() { app.session.input(Input::Point(end)) } else { app.session.idle_click(end, mods.shift) };
+                    let done = if app.session.prompting() { app.session.input(Input::Point(app.session.screen_point(end))) } else { app.session.idle_click(end, mods.shift) };
                     if let Err(e) = done {
                         app.session.echo(e.to_string());
                     }
@@ -1155,7 +1167,7 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
             // Preserve a snap's viewport origin for DIST, and its deferred curve where needed.
             let result = match app.canvas.snap {
                 Some(hit) => app.session.input_snapped(hit),
-                None => app.session.input(Input::Point(p)),
+                None => app.session.input(Input::Point(app.session.screen_point(p))),
             };
             if let Err(e) = result {
                 app.session.echo(e.to_string());
@@ -1221,6 +1233,18 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
 /// Put the cursor at `raw` (world, `None` off the canvas): snaps, ortho and polar, a locked
 /// Dynamic Input value and typed grip dimensions applied (`app.canvas.cursor`, `.snap`, `.track`).
 fn track_cursor(app: &mut CadApp, raw: Option<Vec2>, xf: &Xf, ctx: &egui::Context, dyn_frame: Option<crate::dyninput::Frame>) {
+    // A 3D view (VPOINT, -VIEW presets, 3DORBIT) shows projected geometry: object snaps, ortho,
+    // polar and tracking work on plan coordinates, so the cursor follows the mouse as it is.
+    if let Some(w) = raw
+        && app.session.view3d().is_some()
+    {
+        app.canvas.cursor = Some(w);
+        app.session.cursor = w;
+        app.canvas.snap = None;
+        app.canvas.track = None;
+        app.session.cursor_deferred = None;
+        return;
+    }
     if let Some(w) = raw {
         let mut eff = effective_point(app, w, xf, ctx);
         // A locked Dynamic Input value (`40,` or `40<` typed, or a Tab-locked second value) holds the
@@ -1318,7 +1342,7 @@ fn press_at(app: &mut CadApp, xf: &Xf, ctx: &egui::Context, pos: Pos2, mods: egu
         // Preserve a snap's viewport origin for DIST, and its deferred curve where needed.
         let result = match app.canvas.snap {
             Some(hit) => app.session.input_snapped(hit),
-            None => app.session.input(Input::Point(p)),
+            None => app.session.input(Input::Point(app.session.screen_point(p))),
         };
         if let Err(e) = result {
             app.session.echo(e.to_string());

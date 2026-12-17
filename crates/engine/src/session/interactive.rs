@@ -398,10 +398,10 @@ impl Session {
                 let ap = self.pixel_size() * self.settings.pickbox.max(1.0) * 1.5;
                 if let Some(pw) = self.pending_window.take() {
                     let crossing = self.window_is_crossing(pw.corner, p);
-                    let hs = select::select_window_in(self.doc()?, &space, self.viewport_frozen(), Bounds2::new(pw.corner, p), crossing);
+                    let hs = select::select_window_in(&*self.pick_doc()?, &space, self.viewport_frozen(), Bounds2::new(pw.corner, p), crossing);
                     return Ok(Some(Input::Pick(cmd::groups::expand(self, hs))));
                 }
-                match select::pick_in(self.doc()?, &space, self.viewport_frozen(), p, ap) {
+                match select::pick_in(&*self.pick_doc()?, &space, self.viewport_frozen(), p, ap) {
                     Some(h) => Ok(Some(Input::Pick(cmd::groups::expand(self, vec![h])))),
                     None => {
                         self.pending_window = Some(PendingWindow { corner: p, during_command: true });
@@ -780,7 +780,8 @@ impl Session {
     /// GRIPOBJLIMIT).
     pub fn shows_grips(&self, selected: usize) -> bool {
         let limit = self.settings.gripobjlimit;
-        self.settings.grips > 0 && (limit == 0 || selected <= limit as usize)
+        // Grips sit at plan points; a 3D view shows the objects elsewhere, so it shows none.
+        self.view3d().is_none() && self.settings.grips > 0 && (limit == 0 || selected <= limit as usize)
     }
 
     /// The text shown on the command line: the active prompt, or "Command:".

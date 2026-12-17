@@ -25,6 +25,10 @@ fn grid_index_ranges(wb: &Bounds2, minor: f64) -> Option<((i64, i64), (i64, i64)
 }
 
 pub(super) fn draw_grid(app: &CadApp, p: &egui::Painter, xf: &Xf) {
+    // The grid lies on the XY plane, drawn for the plan view only.
+    if app.session.view3d().is_some() {
+        return;
+    }
     let t = Tokens::get();
     let s = app.session.drafting_settings();
     let wb = xf.world_bounds();

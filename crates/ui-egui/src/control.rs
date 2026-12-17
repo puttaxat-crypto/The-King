@@ -428,7 +428,7 @@ fn handle_request(app: &mut CadApp, ctx: &egui::Context, req: &ControlRequest) -
             app.session.lisp_settle_answer();
             let r = match s("button").unwrap_or("left") {
                 "right" => app.session.input(Input::Enter),
-                _ if app.session.prompting() => app.session.input(Input::Point(wp)),
+                _ if app.session.prompting() => app.session.input(Input::Point(app.session.screen_point(wp))),
                 _ => app.session.idle_click(wp, p.get("shift").and_then(Value::as_bool).unwrap_or(false)),
             };
             match r {
@@ -543,6 +543,8 @@ fn handle_request(app: &mut CadApp, ctx: &egui::Context, req: &ControlRequest) -
             };
             let opts = cadcraft_render::Options {
                 view: window,
+                // What the screen shows: a 3D view of model space draws projected.
+                view3d: if window.is_none() { app.session.view3d() } else { None },
                 transparency: app.session.settings.transparency_display,
                 plot_style_table: look.plot_style_table.clone(),
                 ..Default::default()

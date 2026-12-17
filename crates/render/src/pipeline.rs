@@ -45,6 +45,9 @@ pub struct Options {
     /// rebuild the view no longer needs). A cancelled build returns a partial list, which the
     /// caller must discard; see [`Options::cancelled`].
     pub cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// A 3D view of model space: objects are drawn projected onto the view plane, in view
+    /// coordinates (see [`crate::view3d`]). `None` (and the plan view) draw the plan.
+    pub view3d: Option<crate::View3d>,
 }
 
 impl Options {
@@ -70,6 +73,7 @@ impl Default for Options {
             transparency: false,
             on_screen: false,
             cancel: None,
+            view3d: None,
         }
     }
 }

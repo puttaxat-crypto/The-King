@@ -689,6 +689,7 @@ impl Headless {
                 let look = cadcraft_engine::render_look::RenderLook::from_params(&st.doc, p)?;
                 let opts = cadcraft_render::Options {
                     view: window,
+                    view3d: if window.is_none() { s.view3d() } else { None },
                     transparency: s.settings.transparency_display,
                     plot_style_table: look.plot_style_table.clone(),
                     ..Default::default()

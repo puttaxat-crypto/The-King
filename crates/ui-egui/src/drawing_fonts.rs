@@ -46,7 +46,13 @@ fn font_for(cluster: &str, fallback: impl Fn(char) -> Option<Face>) -> Option<eg
 /// The letter of `c`'s script that the interface's x-height measures: a Thai consonant without
 /// ascender or descender, else the face's own Latin x.
 fn reference_letter(c: char) -> char {
-    if ('\u{0e00}'..='\u{0e7f}').contains(&c) { 'ก' } else { 'x' }
+    if ('\u{0e00}'..='\u{0e7f}').contains(&c) {
+        'ก'
+    } else if ('\u{0e80}'..='\u{0eff}').contains(&c) {
+        'ກ'
+    } else {
+        'x'
+    }
 }
 
 /// How much a face is scaled up whose reference letter is `height` ems tall: to [`X_HEIGHT`],

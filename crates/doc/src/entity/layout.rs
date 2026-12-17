@@ -213,6 +213,21 @@ pub struct TableCell {
     /// `None`: its cell style's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_height: Option<f64>,
+    /// The cell's own alignment (1 top left .. 9 bottom right, as MTEXT attachment), set by
+    /// Visual LISP `SetCellAlignment`; `None`: its cell style's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub align: Option<u8>,
+    /// A block shown in the cell (Visual LISP `SetBlockTableRecordId`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block: Option<CellBlock>,
+}
+
+/// A block in a table cell: its name and scale (0: fit to the cell).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CellBlock {
+    pub name: String,
+    pub scale: f64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

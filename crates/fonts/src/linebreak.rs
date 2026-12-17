@@ -39,7 +39,9 @@ const MAX_CACHED_BYTES: usize = 4 << 20;
 /// following vowel or sign (ะ า ำ ๅ, ๆ, ฯ), and `prev` is no leading vowel (เ แ โ ใ ไ), which is
 /// written before the consonant it belongs to.
 fn cluster_boundary(prev: char, next: char) -> bool {
-    !crate::bidi::is_mark(next) && !matches!(next, 'ะ' | 'า' | 'ำ' | 'ๅ' | 'ๆ' | 'ฯ') && !matches!(prev, 'เ' | 'แ' | 'โ' | 'ใ' | 'ไ')
+    !crate::bidi::is_mark(next)
+        && !matches!(next, 'ะ' | 'า' | 'ำ' | 'ๅ' | 'ๆ' | 'ฯ' | 'ະ' | 'າ' | 'ຳ' | 'ໆ' | 'ຯ' | 'ຽ')
+        && !matches!(prev, 'เ' | 'แ' | 'โ' | 'ใ' | 'ไ' | 'ເ' | 'ແ' | 'ໂ' | 'ໃ' | 'ໄ')
 }
 
 /// The line segmenter with the Southeast Asian LSTM models, built once.

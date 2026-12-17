@@ -249,6 +249,23 @@ const THAI_FALLBACK: &[&str] = &[
     "waree",
     "sarabun",
 ];
+/// Fonts for Lao text drawn in a font without Lao letters: the faces Lao drawings use
+/// (Phetsarath OT, Saysettha OT and their mixes with Times New Roman), then Noto, then the fonts
+/// each OS ships (Windows Lao UI and DokChampa, Leelawadee; macOS Lao Sangam MN).
+const LAO_FALLBACK: &[&str] = &[
+    "phetsarath",
+    "saysettha",
+    "notosanslao",
+    "notoseriflao",
+    "laoui",
+    "universallao",
+    "dokchampa",
+    "leelawui",
+    "leelawadeeui",
+    "leelawad",
+    "laosangam",
+    "lao",
+];
 /// Script-specific fallback files loaded per character, at most.
 const MAX_SCRIPT_FILES: usize = 4;
 
@@ -273,6 +290,7 @@ fn script_fallback(c: char) -> &'static [&'static str] {
         '\u{0600}'..='\u{08FF}' | '\u{FB50}'..='\u{FDFF}' | '\u{FE70}'..='\u{FEFF}' => ARABIC_FALLBACK,
         '\u{0590}'..='\u{05FF}' | '\u{FB1D}'..='\u{FB4F}' => HEBREW_FALLBACK,
         '\u{0E00}'..='\u{0E7F}' => THAI_FALLBACK,
+        '\u{0E80}'..='\u{0EFF}' => LAO_FALLBACK,
         _ => &[],
     }
 }
@@ -1765,7 +1783,7 @@ mod family_tests {
         for c in ['\u{0E01}', '\u{0E33}', '\u{0E34}', '\u{0E4C}', '\u{0E50}'] {
             assert!(script_fallback(c).contains(&"notosansthai"), "{c}");
         }
-        assert!(script_fallback('a').is_empty() && script_fallback('\u{0E80}').is_empty());
+        assert!(script_fallback('a').is_empty() && script_fallback('\u{0E80}') == LAO_FALLBACK);
         // Windows, macOS and Linux each ship one of them under these file names.
         let stems: Vec<String> = ["LeelawUI", "Thonburi", "Loma", "msyh"].map(norm).to_vec();
         assert!(stems.iter().filter(|s| THAI_FALLBACK.iter().any(|p| s.contains(p))).count() == 3);

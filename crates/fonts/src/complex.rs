@@ -28,9 +28,10 @@ pub(crate) fn needed(s: &str) -> bool {
     s.chars().any(|c| bidi::is_rtl(c) || is_thai(c))
 }
 
-/// Whether `c` is in the Thai block.
+/// Whether `c` is in the Thai or the Lao block: both write vowels and tone marks above and
+/// below the consonant, so both are shaped (and wrapped between words) the same way.
 pub(crate) fn is_thai(c: char) -> bool {
-    matches!(c, '\u{0E00}'..='\u{0E7F}')
+    matches!(c, '\u{0E00}'..='\u{0E7F}' | '\u{0E80}'..='\u{0EFF}')
 }
 
 /// What draws a piece of a run.

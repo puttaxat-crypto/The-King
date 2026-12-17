@@ -17,8 +17,6 @@ use crate::theme::Tokens;
 /// Smallest and largest size of the text in the box, in points: the box stays readable at any zoom.
 const MIN_PX: f32 = 13.0;
 const MAX_PX: f32 = 36.0;
-/// Families the font list offers besides the one set in the text.
-const FAMILIES: [&str; 6] = ["Arial", "Times New Roman", "Courier New", "Verdana", "Georgia", "Calibri"];
 /// The standard colours (ACI 1..=7) of the colour menu.
 const SWATCHES: [u16; 7] = [1, 2, 3, 4, 5, 6, 7];
 /// Ruler snap, in text heights.
@@ -118,6 +116,10 @@ pub fn show(app: &mut CadApp, ctx: &egui::Context) {
             // A family name, not a font file (`txt.shx`, `arial.ttf`).
             if !f.is_empty() && !f.contains('.') {
                 fmt.base_font = f;
+            } else if let Some(fam) = crate::fontpick::family_of(ctx, &f) {
+                // A font file (`NotoSansLao-Regular.ttf`): its family, so bold or italic keeps the
+                // style's font (a Lao style stays Lao) instead of switching to Arial.
+                fmt.base_font = fam;
             }
         }
         // An existing text opens with the caret at its end.
@@ -253,19 +255,11 @@ fn toolbar(ui: &mut egui::Ui, st: &mut State, base_h: f64) {
         ui.add_space(4.0);
         // Font
         let shown = cur.font.clone().unwrap_or_else(|| st.fmt.base_font.clone());
-        egui::ComboBox::from_id_salt("mtext_font")
-            .width(120.0)
-            .selected_text(shown.clone())
-            .show_ui(ui, |ui| {
-                for fam in FAMILIES.iter().map(ToString::to_string).chain(cur.font.clone().filter(|f| !FAMILIES.contains(&f.as_str()))) {
-                    if ui.selectable_label(shown == fam, &fam).clicked() {
-                        change(st, |c| c.font = Some(fam.clone()));
-                        refocus = true;
-                    }
-                }
-            })
-            .response
-            .accessible_name(crate::tl!("Font"));
+        // Every installed font, searched by typing, each drawn in its own font.
+        if let Some(fam) = crate::fontpick::family_combo(ui, "mtext_font", &shown, 150.0) {
+            change(st, |c| c.font = Some(fam.clone()));
+            refocus = true;
+        }
         // Height
         let mut h = cur.height.unwrap_or(base_h);
         if height_field(ui, &mut h, base_h) {

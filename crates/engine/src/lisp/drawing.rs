@@ -1064,7 +1064,9 @@ fn end_polyline(ctx: &mut Ctx<'_>) -> Result<Flow, LispError> {
     // The header's common properties, read as those of a LINE with the same groups.
     let items: Vec<Value> = header
         .iter()
-        .filter(|it| !matches!(it, Value::Cons(c) if matches!(c.car, Value::Int(0) | Value::Int(10) | Value::Int(11) | Value::Int(66) | Value::Int(70))))
+        .filter(
+            |it| !matches!(it, Value::Cons(c) if matches!(c.car, Value::Int(0) | Value::Int(10) | Value::Int(11) | Value::Int(66) | Value::Int(70))),
+        )
         .collect();
     let mut line = vec![Value::cons(Value::Int(0), Value::str("LINE"))];
     line.extend(items);
@@ -1338,7 +1340,8 @@ fn block_slots(ctx: &mut Ctx<'_>) -> Arc<BlockSlots> {
 pub fn layoutlist(ctx: &mut Ctx<'_>, a: Vec<Value>) -> Result<Flow, LispError> {
     arity(&a, 0, 0)?;
     let Ok(d) = ctx.s.doc() else { return Ok(Flow::Value(Value::Nil)) };
-    let mut ls: Vec<(u32, String)> = d.layouts.iter().filter(|l| !l.name.eq_ignore_ascii_case("Model")).map(|l| (l.tab_order, l.name.clone())).collect();
+    let mut ls: Vec<(u32, String)> =
+        d.layouts.iter().filter(|l| !l.name.eq_ignore_ascii_case("Model")).map(|l| (l.tab_order, l.name.clone())).collect();
     ls.sort();
     Ok(Flow::Value(Value::list(ls.into_iter().map(|(_, n)| Value::str(&n)).collect::<Vec<_>>())))
 }

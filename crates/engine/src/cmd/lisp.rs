@@ -15,6 +15,12 @@ pub fn specs() -> Vec<CommandSpec> {
             .params("{path: .lsp file} | {name, data: base64 | text} → {value?, commands: [commands the file defined], error?}")
             .noundo()
             .interactive(|_| Ok(Box::new(ApploadM))),
+        CommandSpec::new("buttons", "Command Buttons", run_buttons)
+            .alias(&["btn"])
+            .params(
+                "{} → {buttons: [{group, label, command, tip, icon: bool, known: bool}], commands: [LISP commands no button names]}; the app shows them on the Tool Sets' Buttons tab",
+            )
+            .noundo(),
         CommandSpec::new("lisp", "Evaluate LISP", run_lisp)
             .params(
                 "{code: LISP source, inputs?: [answers to get… calls: numbers, strings, [x,y] points]} → {value (printed as prin1), output: lines printed, error?}",
@@ -124,4 +130,26 @@ impl Interactive for ApploadM {
             Err(e) => Err(e),
         }
     }
+}
+
+/// BUTTONS as a JSON call: the buttons the drawing's LISP asks for in `*CC-BUTTONS*` and its
+/// other LISP commands. The app shows them on the Tool Sets' Buttons tab instead.
+fn run_buttons(s: &mut Session, _p: &Value) -> Result<Value> {
+    let buttons = s.lisp_buttons();
+    let named: Vec<String> = buttons.iter().map(|b| crate::lisp::button_command_name(&b.command)).collect();
+    let list: Vec<Value> = buttons
+        .iter()
+        .map(|b| {
+            json!({
+                "group": b.group,
+                "label": b.label,
+                "command": b.command,
+                "tip": b.tip,
+                "icon": b.icon.is_some(),
+                "known": s.names_a_command(&crate::lisp::button_command_name(&b.command)),
+            })
+        })
+        .collect();
+    let commands: Vec<String> = s.lisp_commands().into_iter().filter(|c| !named.contains(&c.to_ascii_lowercase())).collect();
+    Ok(json!({ "buttons": list, "commands": commands }))
 }

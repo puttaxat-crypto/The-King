@@ -163,6 +163,9 @@ fn route_ui_subsystems(app: &mut CadApp, id: &str, params: &Value) -> Option<Res
     if let Some(r) = crate::blocks_palette::route(app, id, params) {
         return Some(r);
     }
+    if let Some(r) = crate::palettes::buttons::route(app, id, params) {
+        return Some(r);
+    }
     if let Some(r) = crate::attedit::route(app, id, params) {
         return Some(r);
     }

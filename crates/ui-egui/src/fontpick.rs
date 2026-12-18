@@ -95,9 +95,7 @@ fn build() -> Vec<FontEntry> {
         out.push(FontEntry { family: value.clone(), value, path: None, index: 0, lao: false, thai: false, shx: true });
     }
     // One entry per family: the file with the shortest name (arial.ttf before arialbd.ttf).
-    out.sort_by(|a, b| {
-        a.family.to_lowercase().cmp(&b.family.to_lowercase()).then(a.value.len().cmp(&b.value.len())).then(a.value.cmp(&b.value))
-    });
+    out.sort_by(|a, b| a.family.to_lowercase().cmp(&b.family.to_lowercase()).then(a.value.len().cmp(&b.value.len())).then(a.value.cmp(&b.value)));
     out.dedup_by(|b, a| a.family.eq_ignore_ascii_case(&b.family));
     out
 }
@@ -231,7 +229,8 @@ pub fn preview(ctx: &egui::Context, font: &PreviewFont, text: &str, px: f32) -> 
     }
     p.made += 1;
     let ppp = ctx.pixels_per_point();
-    let tex = shape(font, text).and_then(|sh| rasterize(&sh, px * ppp)).map(|img| ctx.load_texture(format!("fontpick-{key}"), img, TextureOptions::LINEAR));
+    let tex =
+        shape(font, text).and_then(|sh| rasterize(&sh, px * ppp)).map(|img| ctx.load_texture(format!("fontpick-{key}"), img, TextureOptions::LINEAR));
     p.map.insert(key.clone(), tex.clone());
     p.order.push_back(key);
     while p.order.len() > MAX_TEXTURES {
@@ -300,7 +299,12 @@ fn rasterize(sh: &Shaped, px: f32) -> Option<ColorImage> {
             pm.fill_path(&path, &paint, tiny_skia::FillRule::EvenOdd, tiny_skia::Transform::identity(), None);
         }
     }
-    let stroke = tiny_skia::Stroke { width: (scale * 0.09).max(1.0) as f32, line_cap: tiny_skia::LineCap::Round, line_join: tiny_skia::LineJoin::Round, ..Default::default() };
+    let stroke = tiny_skia::Stroke {
+        width: (scale * 0.09).max(1.0) as f32,
+        line_cap: tiny_skia::LineCap::Round,
+        line_join: tiny_skia::LineJoin::Round,
+        ..Default::default()
+    };
     for s in &sh.strokes {
         let mut pb = tiny_skia::PathBuilder::new();
         let mut pts = s.iter();
@@ -372,11 +376,16 @@ pub fn font_combo(ui: &mut egui::Ui, id_salt: impl std::hash::Hash + std::fmt::D
     let list = fonts(ui.ctx());
     let shown = shown_name(&list, current);
     let mut picked = None;
-    let r = egui::ComboBox::from_id_salt(id).width(width).height(420.0).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).selected_text(shown.clone()).show_ui(ui, |ui| {
-        let mut st: PickState = ui.data(|d| d.get_temp(id)).unwrap_or_default();
-        picked = list_ui(ui, &list, current, &mut st);
-        ui.data_mut(|d| d.insert_temp(id, st));
-    });
+    let r = egui::ComboBox::from_id_salt(id)
+        .width(width)
+        .height(420.0)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .selected_text(shown.clone())
+        .show_ui(ui, |ui| {
+            let mut st: PickState = ui.data(|d| d.get_temp(id)).unwrap_or_default();
+            picked = list_ui(ui, &list, current, &mut st);
+            ui.data_mut(|d| d.insert_temp(id, st));
+        });
     if r.inner.is_none() {
         // Closed: the next opening starts with an empty search that has the keyboard.
         ui.data_mut(|d| d.remove::<PickState>(id));
@@ -472,7 +481,13 @@ fn row(ui: &mut egui::Ui, e: &FontEntry, selected: bool) -> egui::Response {
         }
     }
     if !tag_text.is_empty() {
-        ui.painter().text(pos2(rect.right() - 4.0, rect.center().y), egui::Align2::RIGHT_CENTER, tag_text, egui::FontId::proportional(12.0), v.weak_text_color());
+        ui.painter().text(
+            pos2(rect.right() - 4.0, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            tag_text,
+            egui::FontId::proportional(12.0),
+            v.weak_text_color(),
+        );
     }
     resp.on_hover_text(format!("{}  ({})", e.family, e.value))
 }

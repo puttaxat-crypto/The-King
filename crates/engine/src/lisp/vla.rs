@@ -1218,9 +1218,26 @@ fn method_applicable_p(c: &mut Ctx<'_>, a: Vec<Value>) -> Result<Flow, LispError
     let p = name_of(arg(&a, 1)?)?;
     let is_table = matches!(&o, Vla::Ent(_)) && matches!(entity(doc(c)?, &o).map(|e| matches!(e.kind, EntityKind::Table(_))), Some(true));
     const TABLE: &[&str] = &[
-        "SETTEXT", "GETTEXT", "SETVALUE", "GETVALUE", "GETCELLVALUE", "SETCELLFORMAT", "SETFORMULA", "GETFORMULA", "SETCELLTEXTHEIGHT",
-        "SETCELLALIGNMENT", "SETROWHEIGHT", "SETCOLUMNWIDTH", "SETBLOCKTABLERECORDID", "SETBLOCKTABLERECORDID32", "SETBLOCKSCALE",
-        "SETAUTOSCALE", "INSERTROWS", "DELETEROWS", "MERGECELLS", "RECOMPUTETABLEBLOCK",
+        "SETTEXT",
+        "GETTEXT",
+        "SETVALUE",
+        "GETVALUE",
+        "GETCELLVALUE",
+        "SETCELLFORMAT",
+        "SETFORMULA",
+        "GETFORMULA",
+        "SETCELLTEXTHEIGHT",
+        "SETCELLALIGNMENT",
+        "SETROWHEIGHT",
+        "SETCOLUMNWIDTH",
+        "SETBLOCKTABLERECORDID",
+        "SETBLOCKTABLERECORDID32",
+        "SETBLOCKSCALE",
+        "SETAUTOSCALE",
+        "INSERTROWS",
+        "DELETEROWS",
+        "MERGECELLS",
+        "RECOMPUTETABLEBLOCK",
     ];
     let ok = match (&o, p.as_str()) {
         (Vla::Ent(_), m) if is_table && TABLE.contains(&m) => true,
@@ -1322,10 +1339,13 @@ fn ldata_store(ctx: &mut Ctx<'_>, all: &[(String, String, Value)]) -> Result<(),
 fn ldata_dict(v: &Value) -> Result<String, LispError> {
     match v {
         Value::Str(s) => Ok(s.to_ascii_uppercase()),
-        Value::Vla(o) => Ok(format!("#OBJ:{}", match &**o {
-            Vla::Ent(h) | Vla::BlockEnt(_, h) => h.hex(),
-            other => other.printed(),
-        })),
+        Value::Vla(o) => Ok(format!(
+            "#OBJ:{}",
+            match &**o {
+                Vla::Ent(h) | Vla::BlockEnt(_, h) => h.hex(),
+                other => other.printed(),
+            }
+        )),
         Value::Ename(h) => Ok(format!("#OBJ:{}", h.hex())),
         other => Err(LispError::bad_arg("stringp", other)),
     }
@@ -1379,11 +1399,8 @@ fn ldata_delete(c: &mut Ctx<'_>, a: Vec<Value>) -> Result<Flow, LispError> {
 
 fn ldata_list(c: &mut Ctx<'_>, a: Vec<Value>) -> Result<Flow, LispError> {
     let dict = ldata_dict(arg(&a, 0)?)?;
-    let items: Vec<Value> = ldata_all(doc(c)?)
-        .into_iter()
-        .filter(|(d, _, _)| d.eq_ignore_ascii_case(&dict))
-        .map(|(_, k, v)| Value::cons(Value::str(&k), v))
-        .collect();
+    let items: Vec<Value> =
+        ldata_all(doc(c)?).into_iter().filter(|(d, _, _)| d.eq_ignore_ascii_case(&dict)).map(|(_, k, v)| Value::cons(Value::str(&k), v)).collect();
     Ok(Flow::Value(Value::list(items)))
 }
 
@@ -1723,7 +1740,8 @@ pub(crate) fn resync(env: &mut Env, d: &Drawing, revision: u64, ended: u64, runs
     if st.reactors.is_empty() {
         return;
     }
-    st.snap = st.reactors.iter().filter(|r| r.enabled && r.object).flat_map(|r| r.owners.iter().copied()).map(|h| (h, d.entity(h).cloned())).collect();
+    st.snap =
+        st.reactors.iter().filter(|r| r.enabled && r.object).flat_map(|r| r.owners.iter().copied()).map(|h| (h, d.entity(h).cloned())).collect();
     st.seen = Some((revision, ended, runs));
 }
 

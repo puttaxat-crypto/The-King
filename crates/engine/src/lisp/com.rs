@@ -15,8 +15,8 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use cadcraft_com::{Dispatch, Var};
 pub use cadcraft_com::Call;
+use cadcraft_com::{Dispatch, Var};
 
 use super::LispError;
 use super::value::Value;
@@ -102,6 +102,8 @@ fn from_var(v: Var, name: &str) -> Value {
         Var::Str(s) => Value::str(&s),
         Var::Obj(obj) => super::vla::com_value(ComObj { obj, name: name.to_string() }),
         Var::Array(items) => Value::list(items.into_iter().map(|x| from_var(x, name)).collect::<Vec<_>>()),
-        Var::Array2(rows) => Value::list(rows.into_iter().map(|r| Value::list(r.into_iter().map(|x| from_var(x, name)).collect::<Vec<_>>())).collect::<Vec<_>>()),
+        Var::Array2(rows) => {
+            Value::list(rows.into_iter().map(|r| Value::list(r.into_iter().map(|x| from_var(x, name)).collect::<Vec<_>>())).collect::<Vec<_>>())
+        }
     }
 }

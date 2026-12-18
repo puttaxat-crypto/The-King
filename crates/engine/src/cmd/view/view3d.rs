@@ -19,7 +19,11 @@ const ORBIT_DEG_PER_PX: f64 = 0.4;
 pub(super) fn specs() -> Vec<CommandSpec> {
     macro_rules! preset {
         ($id:literal, $label:literal, $p:expr) => {
-            CommandSpec::new($id, $label, |s, p| run_preset(s, $p, bool_or(p, "fit", true))).menu(&["View", "3D Views", $label]).params("{fit?: bool (default true)}").noundo().transparent()
+            CommandSpec::new($id, $label, |s, p| run_preset(s, $p, bool_or(p, "fit", true)))
+                .menu(&["View", "3D Views", $label])
+                .params("{fit?: bool (default true)}")
+                .noundo()
+                .transparent()
         };
     }
     vec![

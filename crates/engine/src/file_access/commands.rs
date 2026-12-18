@@ -490,6 +490,7 @@ pub const NO_FILES: &[&str] = &[
     "table.recalc",
     "tabledit",
     "tabletext",
+    "buttons",
     "table.break",
     "tolerance",
     "txt2mtxt",

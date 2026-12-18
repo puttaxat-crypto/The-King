@@ -10,7 +10,7 @@ impl Session {
 
     /// Whether `name`, as typed, is a command, an alias or a LISP command: the lookups
     /// [`Session::start`] dispatches by, so only ASCII is lower-cased and a Greek alias stays as stored.
-    fn names_a_command(&self, name: &str) -> bool {
+    pub fn names_a_command(&self, name: &str) -> bool {
         let lower = name.trim_start_matches(['_', '.', '-']).to_ascii_lowercase();
         let dashed = name.trim_start_matches(['_', '.']);
         find_command(&cmd::resolve_alias(dashed)).is_some()

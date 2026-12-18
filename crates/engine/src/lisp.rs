@@ -9,6 +9,7 @@
 pub type BlockSlots = HashMap<Handle, (Arc<cadcraft_doc::Entity>, Option<Handle>)>;
 
 pub mod builtins;
+pub mod com;
 mod curve;
 pub mod dcl;
 mod drawing;
@@ -19,7 +20,6 @@ pub mod read;
 mod startup;
 mod system;
 pub mod value;
-pub mod com;
 mod vla;
 
 use std::collections::HashMap;
@@ -1044,6 +1044,50 @@ impl Session {
         names
     }
 
+    /// The buttons the active drawing's LISP asks for in `*CC-BUTTONS*`, in its order: a list
+    /// whose items are `("Group" "Label" "COMMAND" ["tooltip"] ["icon"])`, or `("Label" "COMMAND")`
+    /// (group "LISP"). The icon is a 24- or 32-bit BMP in base64. Items that are not lists of
+    /// strings with a command are left out; the variable unset gives none.
+    pub fn lisp_buttons(&self) -> Vec<LispButton> {
+        let Ok(uid) = self.state().map(|s| s.uid) else { return Vec::new() };
+        let Some(env) = self.lisp.envs.get(&uid) else { return Vec::new() };
+        let list = env.globals.get(&Sym::new(BUTTONS_VAR)).cloned().unwrap_or_default();
+        if !matches!(list, Value::Cons(_)) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for item in list.iter().take(MAX_BUTTONS) {
+            let words: Vec<String> = item
+                .iter()
+                .take(5)
+                .map(|v| match v {
+                    Value::Str(s) => s.to_string(),
+                    Value::Sym(s) => s.name().to_string(),
+                    _ => String::new(),
+                })
+                .collect();
+            let button = match words.as_slice() {
+                [label, command] => LispButton { group: "LISP".into(), label: label.clone(), command: command.clone(), ..Default::default() },
+                [group, label, command, rest @ ..] => LispButton {
+                    group: group.clone(),
+                    label: label.clone(),
+                    command: command.clone(),
+                    tip: rest.first().cloned().unwrap_or_default(),
+                    icon: rest.get(1).filter(|s| !s.is_empty()).cloned(),
+                },
+                _ => continue,
+            };
+            let command = button_command(&button.command);
+            if command.is_empty() {
+                continue;
+            }
+            let label = if button.label.trim().is_empty() { command.to_ascii_uppercase() } else { button.label.trim().to_string() };
+            let group = if button.group.trim().is_empty() { "LISP".to_string() } else { button.group.trim().to_string() };
+            out.push(LispButton { group, label, command, ..button });
+        }
+        out
+    }
+
     /// A `c:` function for a command name typed at the command line.
     pub(crate) fn lisp_command(&self, name: &str) -> Option<Value> {
         if self.lisp.active {
@@ -1087,6 +1131,40 @@ impl Session {
 fn file_key(name: &str) -> String {
     let base = std::path::Path::new(&name.replace('\\', "/")).file_name().and_then(std::ffi::OsStr::to_str).unwrap_or(name).to_ascii_lowercase();
     base.strip_suffix(".lsp").map(str::to_string).unwrap_or(base)
+}
+
+/// The LISP variable whose list the Tool Sets' Buttons tab shows as buttons.
+pub const BUTTONS_VAR: &str = "*CC-BUTTONS*";
+/// The most buttons read from it.
+const MAX_BUTTONS: usize = 200;
+
+/// A button a LISP program asks for (see [`Session::lisp_buttons`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LispButton {
+    pub group: String,
+    pub label: String,
+    /// The command line it types: a command name, or a name with its inputs (`ZOOM E`).
+    pub command: String,
+    pub tip: String,
+    /// A BMP in base64.
+    pub icon: Option<String>,
+}
+
+/// The first word of a button's command line, lower case: the command it starts.
+pub fn button_command_name(command: &str) -> String {
+    command.split_whitespace().next().unwrap_or("").to_ascii_lowercase()
+}
+
+/// A button's command as typed: an AutoCAD menu macro's cancels (`^C^C`), its leading `_`
+/// language mark and its trailing Enter (`;` or a space) are dropped.
+pub fn button_command(macro_text: &str) -> String {
+    let mut t = macro_text.trim();
+    while let Some(rest) = t.strip_prefix("^C").or_else(|| t.strip_prefix("^c")) {
+        t = rest.trim_start();
+    }
+    let t = t.trim_end_matches([';', ' ']).trim();
+    let t = t.strip_prefix('_').unwrap_or(t);
+    t.trim().to_string()
 }
 
 #[cfg(test)]

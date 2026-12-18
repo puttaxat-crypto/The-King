@@ -971,7 +971,11 @@ fn handle_presses(app: &mut CadApp, ui: &egui::Ui, context: &PressContext) -> bo
                 // PICKDRAG off: a window takes two clicks, a drag doesn't close it (#1032).
                 if app.session.settings.pickdrag && p.released_as_drag(pos, now) && p.opened_window && app.session.pending_window.is_some() {
                     let end = xf.to_world(pos);
-                    let done = if app.session.prompting() { app.session.input(Input::Point(app.session.screen_point(end))) } else { app.session.idle_click(end, mods.shift) };
+                    let done = if app.session.prompting() {
+                        app.session.input(Input::Point(app.session.screen_point(end)))
+                    } else {
+                        app.session.idle_click(end, mods.shift)
+                    };
                     if let Err(e) = done {
                         app.session.echo(e.to_string());
                     }

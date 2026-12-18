@@ -126,8 +126,12 @@ pub struct UiState {
     /// pointer"), screen readers, recorders and remote desktops track the system cursor and lose it
     /// when it is hidden. Off unless the host defaults to it ([`CadApp::set_system_cursor_default`]).
     pub system_cursor: bool,
-    /// "Drafting" or "Modeling".
+    /// "Drafting", "Modeling" or "Buttons".
     pub toolset_tab: String,
+    /// Whether the active drawing's LISP asked for buttons when last looked: the first time it
+    /// does, Tool Sets open on the Buttons tab.
+    #[serde(skip)]
+    pub lisp_buttons_seen: bool,
     pub collapsed_groups: Vec<String>,
     /// Tools the user took out of the Tool Sets palette (command ids); each category's gear
     /// menu puts them back.
@@ -225,6 +229,7 @@ impl Default for UiState {
             show_layer_list: false,
             system_cursor: false,
             toolset_tab: "Drafting".into(),
+            lisp_buttons_seen: false,
             collapsed_groups: Vec::new(),
             hidden_tools: Vec::new(),
             properties_all: true,
@@ -1169,6 +1174,7 @@ impl CadApp {
             Some(roots) => cadcraft_engine::file_access::confine(Some(&roots), || self.session.lisp_tick()),
             None => self.session.lisp_tick(),
         }
+        palettes::buttons::reveal(self);
         // Time-based and idempotent by its own deadline; keeps autosave alive while hidden.
         self.autosave_tick(ctx);
         #[cfg(not(target_arch = "wasm32"))]

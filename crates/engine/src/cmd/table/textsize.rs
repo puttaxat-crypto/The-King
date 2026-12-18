@@ -121,7 +121,9 @@ fn fit(d: &Drawing, t: &mut Table, which: &[(usize, usize)]) -> (usize, usize) {
         let k = t.text_height / st.text_height;
         if k.is_finite() && k > 0.0 { k } else { 1.0 }
     };
-    let span = |t: &Table, r: usize, c: usize| t.cells.get(r).and_then(|row| row.get(c)).and_then(|x| x.merged).map_or((1, 1), |(a, b)| (a.max(1) as usize, b.max(1) as usize));
+    let span = |t: &Table, r: usize, c: usize| {
+        t.cells.get(r).and_then(|row| row.get(c)).and_then(|x| x.merged).map_or((1, 1), |(a, b)| (a.max(1) as usize, b.max(1) as usize))
+    };
     // Columns first (a wider column wraps less).
     let mut cols = 0;
     let g = cadcraft_render::table_geometry(d, t);
@@ -375,7 +377,9 @@ impl Interactive for TableTextM {
         match self.stage {
             Stage::Select => {
                 let kw = match &i {
-                    Input::Keyword(t) | Input::Text(t) => self.prompt(s).match_keyword(t).or_else(|| (!t.trim().is_empty()).then(|| t.trim().to_string())),
+                    Input::Keyword(t) | Input::Text(t) => {
+                        self.prompt(s).match_keyword(t).or_else(|| (!t.trim().is_empty()).then(|| t.trim().to_string()))
+                    }
                     _ => None,
                 };
                 if let Some(k) = kw {

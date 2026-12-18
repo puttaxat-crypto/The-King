@@ -94,7 +94,8 @@ fn run_view(s: &mut Session, p: &Value) -> Result<Value> {
         }
         "orthographic" | "o" => {
             let pr = str_param(p, "name")
-                .and_then(cadcraft_render::ViewPreset::parse).ok_or_else(|| bad("view", "`name` must be top, bottom, front, back, left, right, swiso, seiso, neiso or nwiso"))?;
+                .and_then(cadcraft_render::ViewPreset::parse)
+                .ok_or_else(|| bad("view", "`name` must be top, bottom, front, back, left, right, swiso, seiso, neiso or nwiso"))?;
             s.set_view3d(pr.view(), true)?;
             Ok(json!({ "preset": pr.name() }))
         }
@@ -296,7 +297,9 @@ impl Interactive for ViewM {
     fn prompt(&self, s: &Session) -> Prompt {
         match self.stage {
             Stage::Main => Prompt::new("Enter an option", Accept::TEXT).kw(&["?", "Delete", "Orthographic", "Restore", "Save", "sEttings", "Window"]),
-            Stage::Ortho => Prompt::new("Enter an option", Accept::TEXT).kw(&["Top", "Bottom", "Front", "BAck", "Left", "Right", "SWiso", "SEiso", "NEiso", "NWiso"]).default("Top"),
+            Stage::Ortho => Prompt::new("Enter an option", Accept::TEXT)
+                .kw(&["Top", "Bottom", "Front", "BAck", "Left", "Right", "SWiso", "SEiso", "NEiso", "NWiso"])
+                .default("Top"),
             Stage::List => Prompt::new("Enter view name(s) to list", Accept::TEXT).default("*"),
             Stage::Delete => Prompt::new("Enter view name(s) to delete", Accept::TEXT),
             Stage::Restore => Prompt::new("Enter view name to restore", Accept::TEXT),

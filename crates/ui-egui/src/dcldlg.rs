@@ -167,17 +167,16 @@ fn children(ui: &mut egui::Ui, d: &Dialog, t: &Tile, horizontal: bool, asks: &mu
         });
     } else {
         // Edit boxes in a column line up: their labels take the width of the longest one.
-        let lw = t
-            .children
-            .iter()
-            .filter(|c| c.kind == "edit_box" && !c.label().is_empty())
-            .map(|c| text_width(ui, c.label()))
-            .fold(0.0f32, f32::max);
+        let lw =
+            t.children.iter().filter(|c| c.kind == "edit_box" && !c.label().is_empty()).map(|c| text_width(ui, c.label())).fold(0.0f32, f32::max);
         ui.vertical(|ui| {
             for c in &t.children {
                 if c.kind == "edit_box" && lw > 0.0 {
                     edit_box(ui, d, c, Some(lw), asks);
-                } else if c.attr("alignment").is_some_and(|a| a.eq_ignore_ascii_case("centered")) && !c.kind.contains("row") && !c.kind.contains("column") {
+                } else if c.attr("alignment").is_some_and(|a| a.eq_ignore_ascii_case("centered"))
+                    && !c.kind.contains("row")
+                    && !c.kind.contains("column")
+                {
                     ui.vertical_centered(|ui| tile(ui, d, c, asks));
                 } else {
                     tile(ui, d, c, asks);

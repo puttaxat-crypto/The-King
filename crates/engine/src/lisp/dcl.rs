@@ -156,12 +156,7 @@ impl DclState {
     /// The next scripted event, or `None` when the script ran out.
     pub fn next_scripted(&mut self) -> Option<DclEvent> {
         let q = self.script.get_or_insert_with(|| {
-            std::env::var("CADCRAFT_DCL_SCRIPT")
-                .unwrap_or_default()
-                .split(';')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect()
+            std::env::var("CADCRAFT_DCL_SCRIPT").unwrap_or_default().split(';').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
         });
         let e = q.pop_front()?;
         Some(match e.split_once('=') {
@@ -362,9 +357,32 @@ fn parse(src: &str) -> Result<HashMap<String, Def>, String> {
 }
 
 const PRIMITIVES: &[&str] = &[
-    "dialog", "row", "column", "boxed_row", "boxed_column", "radio_row", "radio_column", "boxed_radio_row",
-    "boxed_radio_column", "button", "edit_box", "list_box", "popup_list", "radio_button", "toggle", "text", "text_part",
-    "concatenation", "paragraph", "image", "image_button", "slider", "spacer", "tile", "cluster", "errtile",
+    "dialog",
+    "row",
+    "column",
+    "boxed_row",
+    "boxed_column",
+    "radio_row",
+    "radio_column",
+    "boxed_radio_row",
+    "boxed_radio_column",
+    "button",
+    "edit_box",
+    "list_box",
+    "popup_list",
+    "radio_button",
+    "toggle",
+    "text",
+    "text_part",
+    "concatenation",
+    "paragraph",
+    "image",
+    "image_button",
+    "slider",
+    "spacer",
+    "tile",
+    "cluster",
+    "errtile",
 ];
 
 const BASE_DCL: &str = r#"
@@ -599,7 +617,11 @@ pub fn step(ctx: &mut Ctx<'_>, _a: Vec<Value>) -> FR {
         None
     };
     if tr {
-        ctx.env.print(&format!("\n[DCL] {} {key}{}", if ev.value.is_some() { "set" } else { "press" }, ev.value.as_ref().map(|v| format!("={v}")).unwrap_or_default()));
+        ctx.env.print(&format!(
+            "\n[DCL] {} {key}{}",
+            if ev.value.is_some() { "set" } else { "press" },
+            ev.value.as_ref().map(|v| format!("={v}")).unwrap_or_default()
+        ));
     }
     let mut forms = Vec::new();
     match act {

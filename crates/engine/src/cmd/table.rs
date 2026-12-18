@@ -5,6 +5,7 @@ mod breaks;
 mod cells;
 pub(crate) mod formula;
 mod paste;
+mod textsize;
 
 pub(crate) use cells::{recalc, tablestyle_cell_style};
 pub use paste::{MAX_PASTE_CELLS, is_tsv_table, parse_tsv};
@@ -43,6 +44,7 @@ pub fn specs() -> Vec<CommandSpec> {
     .into_iter()
     .chain(cells::specs())
     .chain(breaks::specs())
+    .chain(textsize::specs())
     .collect()
 }
 

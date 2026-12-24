@@ -1,0 +1,1411 @@
+//! DXF data shared by the reader and the writer beyond plain entity geometry:
+//! dimension-variable group codes (DIMSTYLE records and the `ACAD` "DSTYLE" override xdata,
+//! both per the DXF Reference), arrowhead block names, extended-data helpers and the
+//! CADCraft-owned payloads (exact associativity, table flags, hatch gradients, parametric
+//! constraints).
+//!
+//! CADCraft's own data lives under the registered application `CADCRAFT` (xdata) and the
+//! named-object-dictionary entries `CADCRAFT_CONSTRAINTS`, `CADCRAFT_LAYERSTATES`,
+//! `CADCRAFT_PLOTSTYLES`, `CADCRAFT_HANDSEED` and `CADCRAFT_MLEADERSTYLE` (XRECORDs). Other
+//! readers keep or ignore them.
+
+use std::collections::HashMap;
+
+use cadcraft_color::Color;
+use cadcraft_doc::{ArrayParams, AssocSnap, Constraint, DimAssoc, DimStyle, Handle, LayerState, Parametric, PlotStyleTable};
+use cadcraft_render::Arrowhead;
+use craft_dxf::{Tag, Version};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Registered application name of CADCraft's extended data.
+pub(crate) const APP: &str = "CADCRAFT";
+/// Named-object-dictionary key of the constraint XRECORD.
+pub(crate) const CONSTRAINTS_KEY: &str = "CADCRAFT_CONSTRAINTS";
+/// Named-object-dictionary key of the saved layer states XRECORD.
+pub(crate) const LAYER_STATES_KEY: &str = "CADCRAFT_LAYERSTATES";
+/// Named-object-dictionary key of the drawing's plot style tables XRECORD.
+pub(crate) const PLOT_STYLES_KEY: &str = "CADCRAFT_PLOTSTYLES";
+/// Named-object-dictionary key of the annotative scaling XRECORD.
+pub(crate) const ANNOTATION_KEY: &str = "CADCRAFT_ANNOTATION";
+/// Named-object-dictionary key of the plot style names dictionary (DXF Reference): its entries
+/// name `ACDBPLACEHOLDER` objects, and layers and objects point at them with group 390.
+pub(crate) const PLOT_STYLE_NAMES_KEY: &str = "ACAD_PLOTSTYLENAME";
+/// Named-object-dictionary key of the XRECORD holding the drawing's next entity handle (hex).
+pub(crate) const HANDSEED_KEY: &str = "CADCRAFT_HANDSEED";
+/// Named-object-dictionary key of the XRECORD holding the current multileader style.
+pub(crate) const MLEADER_STYLE_KEY: &str = "CADCRAFT_MLEADERSTYLE";
+/// Named-object-dictionary key of the XRECORD holding model space's current UCS name ($UCSNAME,
+/// which the DWG bridge drops).
+pub(crate) const UCS_NAME_KEY: &str = "CADCRAFT_UCSNAME";
+/// Header-value key of the `*Active` VPORT records' group 72 ("Circle sides" in the DXF
+/// Reference, VPORT), kept as the file has it so that a save writes it back. CADCraft gives it no
+/// meaning of its own, and a drawing that stores none is written without it.
+pub(crate) const VPORT_CIRCLE_SIDES_KEY: &str = "CADCRAFT_VPORT_CIRCLE_SIDES";
+
+/// `v` when a VPORT group 72 can hold it: a 16-bit integer, the type of groups 60-79 (DXF
+/// Reference, Group Code Value Types).
+pub(crate) fn circle_sides(v: i64) -> Option<i64> {
+    i16::try_from(v).ok().map(i64::from)
+}
+
+/// Whether the UCS at `origin` with axes `x`, `y` is exactly the named UCS `u` (to rounding):
+/// only then is the current UCS still that named one, read or written. The origin may differ by
+/// printing round-off only: we write the shortest exact form and other programs 15–16
+/// significant digits (half a unit in the 15th is 5e-16 of the value), so 1e-14 of the value,
+/// plus 1e-9 near the World origin, covers it while even 1e12 away a 0.5 move is a different UCS.
+/// The axes match to 1e-9 of their length, so short axes turned to another direction don't.
+pub(crate) fn is_named_frame(u: &cadcraft_doc::Ucs, origin: cadcraft_geom::Vec3, x: cadcraft_geom::Vec3, y: cadcraft_geom::Vec3) -> bool {
+    let axis = |a: cadcraft_geom::Vec3, b: cadcraft_geom::Vec3| (a - b).len() <= 1e-9 * a.len().max(b.len());
+    (origin - u.origin).len() <= 1e-9 + 1e-14 * origin.len() && axis(x, u.x_axis) && axis(y, u.y_axis)
+}
+
+/// The UCS table record named `name` whose frame the UCS at `origin`, `x`, `y` still is: the only
+/// case in which a current UCS (model space's or a layout's, read or written) keeps that name.
+pub(crate) fn named_ucs<'a>(
+    ucss: &'a [cadcraft_doc::Ucs],
+    name: &str,
+    origin: cadcraft_geom::Vec3,
+    x: cadcraft_geom::Vec3,
+    y: cadcraft_geom::Vec3,
+) -> Option<&'a cadcraft_doc::Ucs> {
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    ucss.iter().find(|u| u.name.eq_ignore_ascii_case(name) && is_named_frame(u, origin, x, y))
+}
+
+/// The drawing's UCSs by name with its ASCII letters lower-cased, each name with its positions in
+/// table order, so the named UCS of each of many layouts is found without scanning every UCS: a
+/// file of N layouts each naming one of N UCSs cost N² name comparisons (#1924).
+pub(crate) struct UcsNames<'a> {
+    ucss: &'a [cadcraft_doc::Ucs],
+    at: std::collections::BTreeMap<String, Vec<usize>>,
+}
+
+impl<'a> UcsNames<'a> {
+    pub(crate) fn new(ucss: &'a [cadcraft_doc::Ucs]) -> Self {
+        let mut at: std::collections::BTreeMap<String, Vec<usize>> = std::collections::BTreeMap::new();
+        for (i, u) in ucss.iter().enumerate() {
+            at.entry(u.name.to_ascii_lowercase()).or_default().push(i);
+        }
+        UcsNames { ucss, at }
+    }
+
+    /// What [`named_ucs`] finds: the first UCS named `name` (without case) whose frame is
+    /// `origin`, `x`, `y`.
+    pub(crate) fn named(
+        &self,
+        name: &str,
+        origin: cadcraft_geom::Vec3,
+        x: cadcraft_geom::Vec3,
+        y: cadcraft_geom::Vec3,
+    ) -> Option<&'a cadcraft_doc::Ucs> {
+        let name = name.trim();
+        if name.is_empty() {
+            return None;
+        }
+        let ucss = self.ucss;
+        self.at.get(&name.to_ascii_lowercase())?.iter().filter_map(|&i| ucss.get(i)).find(|u| is_named_frame(u, origin, x, y))
+    }
+}
+
+/// The entries of a list (a table's records, a drawing's styles), by name with its ASCII letters
+/// lower-cased, each name at the position of its first entry. A later record of a name replaces
+/// the first, which keeps its place and takes the later record's name. Each record or lookup is
+/// then a map lookup, not a scan of the list: a file of N records, or of N objects each naming one
+/// of N styles, cost N² name comparisons (#1924). Ordered by name rather than hashed, so its cost
+/// does not depend on hash keys.
+#[derive(Default)]
+pub(crate) struct ByName(std::collections::BTreeMap<String, usize>);
+
+impl ByName {
+    /// The entries the list starts with; the first of a name is the one kept.
+    pub(crate) fn new<T>(list: &[T], name: impl Fn(&T) -> &str) -> Self {
+        ByName(list.iter().enumerate().rev().map(|(i, t)| (name(t).to_ascii_lowercase(), i)).collect())
+    }
+
+    /// Put `item`, named `name`, in place of the first entry of that name, else at the end.
+    pub(crate) fn put<T>(&mut self, list: &mut Vec<T>, name: &str, item: T) {
+        let key = name.to_ascii_lowercase();
+        match self.0.get(&key).and_then(|&i| list.get_mut(i)) {
+            Some(x) => *x = item,
+            None => {
+                self.0.insert(key, list.len());
+                list.push(item);
+            }
+        }
+    }
+
+    /// The position of the first entry named `name` (ignoring ASCII case), while the list has
+    /// changed only through [`ByName::put`] since [`ByName::new`].
+    pub(crate) fn position(&self, name: &str) -> Option<usize> {
+        self.0.get(&name.to_ascii_lowercase()).copied()
+    }
+}
+
+/// Whether `x` and `y` can be a UCS's axes: finite, not zero and not along each other (relative
+/// to their lengths, so short but square axes are fine). Read and written by the same rule.
+pub(crate) fn usable_axes(x: cadcraft_geom::Vec3, y: cadcraft_geom::Vec3) -> bool {
+    x.is_finite() && y.is_finite() && x.len() > 1e-12 && y.len() > 1e-12 && x.cross(y).len() > 1e-9 * x.len() * y.len()
+}
+/// Most plot style tables and plot style names read from a file.
+pub(crate) const MAX_PLOT_STYLE_TABLES: usize = 1000;
+pub(crate) const MAX_PLOT_STYLE_NAMES: usize = 100_000;
+
+/// Caps for hostile input.
+pub(crate) const MAX_XDATA_ITEMS: usize = 4096;
+pub(crate) const MAX_PAYLOAD: usize = 64 << 20;
+pub(crate) const MAX_CONSTRAINTS: usize = 1_000_000;
+pub(crate) const MAX_LAYER_STATES: usize = 100_000;
+
+/// How a dimension variable is stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum K {
+    Real,
+    Int,
+    Bool,
+    Str,
+    /// ACI colour number (0 ByBlock, 256 ByLayer).
+    Color,
+    /// A character stored as its code (DIMDSEP).
+    Char,
+    /// Handle of a STYLE record (DIMTXSTY).
+    TextStyle,
+    /// Handle of an arrowhead BLOCK_RECORD (DIMBLK, DIMBLK1, DIMBLK2, DIMLDRBLK).
+    Block,
+    /// Handle of an LTYPE record (DIMLTYPE, DIMLTEX1, DIMLTEX2); "" (ByBlock) isn't written.
+    Linetype,
+    /// An angle: degrees in the style, radians in the file (DIMJOGANG).
+    Angle,
+}
+
+/// [`DimStyle`] field (camelCase) → DIMSTYLE group code (DXF Reference, DIMSTYLE table). The
+/// same codes identify variables in the DSTYLE override xdata.
+pub(crate) const DIM_CODES: &[(&str, i32, K)] = &[
+    ("post", 3, K::Str),
+    ("altPost", 4, K::Str),
+    ("scale", 40, K::Real),
+    ("arrowSize", 41, K::Real),
+    ("extOffset", 42, K::Real),
+    ("baselineSpacing", 43, K::Real),
+    ("extExtend", 44, K::Real),
+    ("round", 45, K::Real),
+    ("dimLineExtend", 46, K::Real),
+    ("tolPlus", 47, K::Real),
+    ("tolMinus", 48, K::Real),
+    ("textHeight", 140, K::Real),
+    ("centerMark", 141, K::Real),
+    ("tickSize", 142, K::Real),
+    ("altFactor", 143, K::Real),
+    ("linearFactor", 144, K::Real),
+    ("tolScale", 146, K::Real),
+    ("textGap", 147, K::Real),
+    ("altRound", 148, K::Real),
+    ("tolerance", 71, K::Bool),
+    ("limits", 72, K::Bool),
+    ("textInsideHorizontal", 73, K::Bool),
+    ("textOutsideHorizontal", 74, K::Bool),
+    ("suppressExt1", 75, K::Bool),
+    ("suppressExt2", 76, K::Bool),
+    ("textAbove", 77, K::Int),
+    ("zeroSuppression", 78, K::Int),
+    ("alt", 170, K::Bool),
+    ("altDecimals", 171, K::Int),
+    ("dimLineColor", 176, K::Color),
+    ("extLineColor", 177, K::Color),
+    ("textColor", 178, K::Color),
+    ("angularDecimals", 179, K::Int),
+    ("decimals", 271, K::Int),
+    ("tolDecimals", 272, K::Int),
+    ("altUnit", 273, K::Int),
+    ("angularUnit", 275, K::Int),
+    ("fractionFormat", 276, K::Int),
+    ("linearUnit", 277, K::Int),
+    ("decimalSeparator", 278, K::Char),
+    ("textJust", 280, K::Int),
+    ("tolZeroSuppression", 284, K::Int),
+    ("altZeroSuppression", 285, K::Int),
+    ("textStyle", 340, K::TextStyle),
+    ("arrowBlock", 342, K::Block),
+    ("arrowBlock1", 343, K::Block),
+    ("arrowBlock2", 344, K::Block),
+    ("fixedExtLength", 49, K::Real),
+    ("jogAngle", 50, K::Angle),
+    // DIMTFILL and DIMTFILLCLR (Open Design Specification for .dwg files 5.4.1, DIMSTYLE). In a
+    // DIMSTYLE record 70 also holds the record's flags, which come first.
+    ("textFill", 69, K::Int),
+    ("textFillColor", 70, K::Color),
+    ("angularZeroSuppression", 79, K::Int),
+    ("arcSymbol", 90, K::Int),
+    ("textVerticalPos", 145, K::Real),
+    ("forceLineInside", 172, K::Bool),
+    ("textInside", 174, K::Bool),
+    ("suppressOutsideArrows", 175, K::Bool),
+    ("textMove", 279, K::Int),
+    ("suppressDim1", 281, K::Bool),
+    ("suppressDim2", 282, K::Bool),
+    ("tolJust", 283, K::Int),
+    ("fit", 289, K::Int),
+    ("fixedExt", 290, K::Bool),
+    ("leaderArrowBlock", 341, K::Block),
+    ("dimLinetype", 345, K::Linetype),
+    ("extLinetype1", 346, K::Linetype),
+    ("extLinetype2", 347, K::Linetype),
+    ("dimLineweight", 371, K::Int),
+    ("extLineweight", 372, K::Int),
+];
+
+/// DIMSAH: separate arrow blocks in use.
+pub(crate) const DIMSAH: i32 = 173;
+/// DIMPOST's group in DIMSTYLE records.
+pub(crate) const DIMPOST: i32 = 3;
+
+/// Variables newer than R2000: DIMFXL, DIMJOGANG, DIMTFILL, DIMTFILLCLR, DIMARCSYM, DIMFXLON,
+/// DIMLTYPE, DIMLTEX1, DIMLTEX2. Files of a variable's [`newer_since`] version or later get it as
+/// a DIMSTYLE group (R2004, and R2007 for DIMTFILL and DIMTFILLCLR); older files get it in a
+/// style's `CADCRAFT` "DIMVARS" xdata (`1070 <code>` then the value, like DSTYLE) instead of a
+/// group an older reader doesn't expect. The reader takes both.
+pub(crate) const NEWER_CODES: &[i32] = &[49, 50, 69, 70, 90, 290, 345, 346, 347];
+/// The first version with [`NEWER_CODES`] as DIMSTYLE groups, except DIMTFILL and DIMTFILLCLR
+/// (see [`newer_since`]): the others came with AutoCAD 2006, whose files are the 2004 format
+/// (AC1018).
+pub(crate) const NEWER_SINCE: Version = Version::R2004;
+
+/// The first version that has `code` (one of [`NEWER_CODES`]) as a DIMSTYLE group: R2007 for
+/// DIMTFILL and DIMTFILLCLR (Open Design Specification for .dwg files 5.4.1), else
+/// [`NEWER_SINCE`].
+pub(crate) fn newer_since(code: i32) -> Version {
+    if matches!(code, 69 | 70) { Version::R2007 } else { NEWER_SINCE }
+}
+/// Xdata list name of [`NEWER_CODES`] values.
+pub(crate) const DIMVARS_LIST: &str = "DIMVARS";
+
+pub(crate) fn dim_code(field: &str) -> Option<(i32, K)> {
+    DIM_CODES.iter().find(|(f, _, _)| *f == field).map(|(_, c, k)| (*c, *k))
+}
+pub(crate) fn dim_field(code: i32) -> Option<(&'static str, K)> {
+    DIM_CODES.iter().find(|(_, c, _)| *c == code).map(|(f, _, k)| (*f, *k))
+}
+
+/// The canonical JSON of a dimension-variable value (as a serialised [`DimStyle`] holds it),
+/// or `None` when the value is unusable for the field.
+///
+/// Working it out serialises a whole style twice, and a drawing's dimensions override the same few
+/// values over and over (thousands of dimensions on a structural plan), so answers are kept per
+/// thread, by field and value: the answer depends on nothing else.
+pub(crate) fn canonical(field: &str, v: &Value) -> Option<Value> {
+    /// Answers kept before the memo starts over.
+    const KEEP: usize = 4096;
+    thread_local! {
+        static MEMO: std::cell::RefCell<HashMap<(&'static str, String), Option<Value>>> = std::cell::RefCell::new(HashMap::new());
+    }
+    let field = DimStyle::field_name(field)?;
+    // A finite number for a real field is taken as it is, unless out of range: what
+    // `apply_fields` makes of it, without the round trip. These values differ from dimension to
+    // dimension (DIMFXL), so they would only fill the memo.
+    if let Some(x) = v.as_f64().filter(|x| x.is_finite())
+        && real_field(field)
+    {
+        let n = serde_json::json!(x);
+        return (!DimStyle::out_of_range(field, &n)).then_some(n);
+    }
+    let key = (field, v.to_string());
+    if let Some(known) = MEMO.with_borrow(|m| m.get(&key).cloned()) {
+        return known;
+    }
+    let answer = canonical_uncached(field, v);
+    MEMO.with_borrow_mut(|m| {
+        if m.len() >= KEEP {
+            m.clear();
+        }
+        m.insert(key, answer.clone());
+    });
+    answer
+}
+
+/// Whether the [`DimStyle`] field `field` holds a real number (it serialises as a float).
+fn real_field(field: &str) -> bool {
+    static DEFAULTS: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    let defaults = DEFAULTS.get_or_init(|| serde_json::to_value(DimStyle::default()).unwrap_or_default());
+    defaults.get(field).is_some_and(Value::is_f64)
+}
+
+/// [`canonical`] for the field `field` (a [`DimStyle::field_name`]), worked out.
+fn canonical_uncached(field: &'static str, v: &Value) -> Option<Value> {
+    let mut st = DimStyle::default();
+    let mut m = serde_json::Map::new();
+    m.insert(field.to_string(), v.clone());
+    if !st.apply_fields(&m).is_empty() {
+        return None;
+    }
+    serde_json::to_value(&st).ok()?.get(field).cloned()
+}
+
+/// A dimension variable encoded for a group: real, integer, string or handle.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum DimVal {
+    Real(f64),
+    Int(i64),
+    Str(String),
+    Handle(String),
+}
+
+/// Name → handle lookups of the writer: text styles, arrowhead blocks and linetypes.
+pub(crate) type Lookup<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+/// Encode a canonical field value. `style` / `block` / `ltype` map names to handles.
+pub(crate) fn encode(kind: K, v: &Value, style: Lookup, block: Lookup, ltype: Lookup) -> Option<DimVal> {
+    Some(match kind {
+        K::Real => DimVal::Real(v.as_f64().filter(|x| x.is_finite())?),
+        K::Int => DimVal::Int(v.as_i64()?),
+        K::Bool => DimVal::Int(i64::from(v.as_bool()?)),
+        K::Str => DimVal::Str(v.as_str()?.to_string()),
+        K::Color => DimVal::Int(i64::from(serde_json::from_value::<Color>(v.clone()).ok()?.to_aci())),
+        K::Char => DimVal::Int(i64::from(u32::from(v.as_str()?.chars().next().unwrap_or('.')))),
+        K::TextStyle => DimVal::Handle(style(v.as_str()?)?),
+        K::Block => {
+            let name = v.as_str()?;
+            DimVal::Handle(if name.trim().is_empty() { "0".to_string() } else { block(name)? })
+        }
+        K::Linetype => DimVal::Handle(ltype(v.as_str().filter(|n| !n.trim().is_empty())?)?),
+        K::Angle => DimVal::Real(v.as_f64().filter(|x| x.is_finite())?.to_radians()),
+    })
+}
+
+/// Decode a group value into the JSON a [`DimStyle`] field takes. `styles` / `blocks` /
+/// `ltypes` map upper-case handles to names.
+pub(crate) fn decode(
+    kind: K,
+    t: &Tag,
+    styles: &HashMap<String, String>,
+    blocks: &HashMap<String, String>,
+    ltypes: &HashMap<String, String>,
+) -> Option<Value> {
+    Some(match kind {
+        K::Real => {
+            let x = t.f64();
+            if !x.is_finite() {
+                return None;
+            }
+            serde_json::json!(x)
+        }
+        K::Int => serde_json::json!(t.i64()),
+        K::Bool => Value::Bool(t.i64() != 0),
+        K::Str => Value::String(t.str()),
+        K::Color => serde_json::to_value(Color::from_aci(i16::try_from(t.i64()).ok()?)).ok()?,
+        K::Char => Value::String(char::from_u32(u32::try_from(t.i64()).ok()?).filter(|c| !c.is_control())?.to_string()),
+        K::TextStyle => Value::String(styles.get(&t.str().trim().to_ascii_uppercase())?.clone()),
+        K::Block => {
+            let h = t.str().trim().to_ascii_uppercase();
+            if h.is_empty() || h == "0" { Value::String(String::new()) } else { Value::String(blocks.get(&h)?.clone()) }
+        }
+        K::Linetype => {
+            let h = t.str().trim().to_ascii_uppercase();
+            if h.is_empty() || h == "0" { Value::String(String::new()) } else { Value::String(ltypes.get(&h)?.clone()) }
+        }
+        K::Angle => {
+            // Rounded so that whole degrees come back whole.
+            let x = (t.f64().to_degrees() * 1e9).round() / 1e9;
+            if !x.is_finite() {
+                return None;
+            }
+            serde_json::json!(x)
+        }
+    })
+}
+
+/// Block names of the arrowheads (the DIMBLK names of the DXF Reference); geometry is ours.
+pub(crate) const ARROWS: &[(Arrowhead, &str)] = &[
+    (Arrowhead::ClosedFilled, "_ClosedFilled"),
+    (Arrowhead::ClosedBlank, "_ClosedBlank"),
+    (Arrowhead::Closed, "_Closed"),
+    (Arrowhead::Dot, "_Dot"),
+    (Arrowhead::DotSmall, "_DotSmall"),
+    (Arrowhead::DotBlank, "_DotBlank"),
+    (Arrowhead::Oblique, "_Oblique"),
+    (Arrowhead::ArchTick, "_ArchTick"),
+    (Arrowhead::Open, "_Open"),
+    (Arrowhead::Open90, "_Open90"),
+    (Arrowhead::Open30, "_Open30"),
+    (Arrowhead::Origin, "_Origin"),
+    (Arrowhead::Origin2, "_Origin2"),
+    (Arrowhead::Small, "_Small"),
+    (Arrowhead::BoxFilled, "_BoxFilled"),
+    (Arrowhead::BoxBlank, "_BoxBlank"),
+    (Arrowhead::DatumFilled, "_DatumFilled"),
+    (Arrowhead::DatumBlank, "_DatumBlank"),
+    (Arrowhead::Integral, "_Integral"),
+    (Arrowhead::None, "_None"),
+];
+
+/// True for a standard arrowhead block name (case-insensitive).
+pub(crate) fn is_standard_arrow(name: &str) -> bool {
+    ARROWS.iter().any(|(_, n)| n.eq_ignore_ascii_case(name))
+}
+
+/// The block an arrow name is written as when no user block has that name: names starting
+/// with `_` are kept (block names are case-insensitive), other recognised names become the
+/// standard name; unrecognised names (which draw as closed filled) give `None`.
+pub(crate) fn arrow_block_name(name: &str) -> Option<(String, Arrowhead)> {
+    let n = name.trim();
+    if n.is_empty() {
+        return None;
+    }
+    let kind = Arrowhead::parse(n);
+    let norm: String = n.trim_start_matches('_').chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_ascii_lowercase();
+    if kind == Arrowhead::ClosedFilled && !matches!(norm.as_str(), "closedfilled" | "filled") {
+        return None;
+    }
+    let std_name = ARROWS.iter().find(|(k, _)| *k == kind).map(|(_, s)| s.to_string())?;
+    let keep = n.starts_with('_') && n.chars().skip(1).all(|c| c.is_ascii_alphanumeric());
+    Some((if keep { n.to_string() } else { std_name }, kind))
+}
+
+/// Applications whose xdata carries layer properties: transparency and description.
+pub(crate) const LAYER_TRANSPARENCY_APP: &str = "AcCmTransparency";
+pub(crate) const LAYER_DESCRIPTION_APP: &str = "AcAecLayerStandard";
+
+/// A transparency percentage (0..=90) as an `AcCmTransparency` value: the alpha with the
+/// "by alpha" flag (0x02 in the top byte).
+pub(crate) fn transparency_to_dxf(percent: u8) -> i64 {
+    let t = u32::from(percent.min(90));
+    i64::from(0x0200_0000 | ((100 - t) * 255 / 100))
+}
+
+/// The percentage of an `AcCmTransparency` value; `None` unless it is "by alpha".
+pub(crate) fn transparency_from_dxf(v: i64) -> Option<u8> {
+    if (v >> 24) & 0xff != 2 {
+        return None;
+    }
+    let alpha = u32::try_from(v & 0xff).ok()?;
+    let opaque = (alpha * 100 + 127) / 255;
+    u8::try_from(100u32.saturating_sub(opaque).min(90)).ok()
+}
+
+/// An xdata string cut to the 255 bytes a `1000` group may hold, at a character boundary.
+pub(crate) fn xdata_str(s: &str) -> &str {
+    let mut end = s.len().min(255);
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.get(..end).unwrap_or_default()
+}
+
+/// The extended data of one application: the groups after its `1001` up to the next `1001`.
+pub(crate) fn xdata<'a>(tags: &'a [Tag], app: &str) -> &'a [Tag] {
+    let Some(start) = tags.iter().position(|t| t.code == 1001 && t.str().trim().eq_ignore_ascii_case(app)) else { return &[] };
+    let rest = tags.get(start + 1..).unwrap_or(&[]);
+    let end = rest.iter().position(|t| t.code == 1001).unwrap_or(rest.len());
+    rest.get(..end).unwrap_or(&[])
+}
+
+/// Whether xdata group `t` is the string `name` (any case): what names a list when a `1002 {`
+/// follows it.
+fn is_list_name(t: &Tag, name: &str) -> bool {
+    t.code == 1000 && t.str().trim().eq_ignore_ascii_case(name)
+}
+
+/// Whether xdata group `t` is the control string `brace` (`{` or `}`).
+fn is_brace(t: &Tag, brace: &str) -> bool {
+    t.code == 1002 && t.str().trim() == brace
+}
+
+/// How many groups the body of a list takes at the start of `body` (the groups after its
+/// `1002 {`), and whether a `1002 }` closes it there; a list left open runs to the end of the
+/// run. Nested braces belong to the body.
+fn xdata_list_body(body: &[Tag]) -> (usize, bool) {
+    let mut depth = 0usize;
+    for (i, t) in body.iter().enumerate() {
+        if is_brace(t, "{") {
+            depth += 1;
+        } else if is_brace(t, "}") {
+            if depth == 0 {
+                return (i, true);
+            }
+            depth -= 1;
+        }
+    }
+    (body.len(), false)
+}
+
+/// The groups inside the first list `1000 <name>` `1002 {` … `1002 }` of an xdata run (nested
+/// braces kept). The name and the opening brace are looked for together: a string that only
+/// reads `<name>`, with no brace after it, starts no list and does not hide a list after it.
+pub(crate) fn xdata_list<'a>(x: &'a [Tag], name: &str) -> &'a [Tag] {
+    let Some(at) = x.windows(2).position(|w| matches!(w, [n, open] if is_list_name(n, name) && is_brace(open, "{"))) else { return &[] };
+    let body = x.get(at + 2..).unwrap_or(&[]);
+    body.get(..xdata_list_body(body).0).unwrap_or(&[])
+}
+
+/// Move the name strings held at brace depth `depth` or deeper from `held` to the end of `kept`,
+/// in the order they had. `held` is in order of depth, so those are its last ones: only they are
+/// looked at, and a call that releases nothing costs one comparison.
+fn release_held(held: &mut Vec<(usize, Tag)>, depth: usize, kept: &mut Vec<Tag>) {
+    let from = held.len() - held.iter().rev().take_while(|(d, _)| *d >= depth).count();
+    kept.extend(held.drain(from..).map(|(_, t)| t));
+}
+
+/// Remove every list `1000 <name>` `1002 {` … `1002 }` from an xdata run, each with its name
+/// group and braces: the lists [`xdata_list`] reads, so what is modelled from one is not kept
+/// raw beside it. Which groups make a list is read from the run as given: a name group with the
+/// opening brace right after it. Every other group stays, a string that only reads `<name>` too.
+///
+/// What is left holds no such list. Where a removed list stood between a name string and an
+/// opening brace, the two would read as a list once written next to each other; the string then
+/// goes behind that group and the groups in braces right after it, to the first place where no
+/// opening brace follows it. It stays inside the braces it stood in, so every group keeps its
+/// nesting, and the groups in the braces stay where they are. One pass over the run.
+pub(crate) fn remove_xdata_lists(x: &mut Vec<Tag>, name: &str) {
+    let mut kept: Vec<Tag> = Vec::with_capacity(x.len());
+    // Name strings that a removal left in front of an opening brace, each with the brace depth
+    // it stood at, until a group that is no opening brace comes at that depth.
+    let mut held: Vec<(usize, Tag)> = Vec::new();
+    // How many braces are open around the next group.
+    let mut depth = 0usize;
+    // Whether a list was removed right after the last group kept.
+    let mut joined = false;
+    let mut rest = x.as_slice();
+    while let Some((t, after)) = rest.split_first() {
+        rest = after;
+        let open = is_brace(t, "{");
+        if open && kept.last().is_some_and(|n| is_list_name(n, name)) {
+            if !joined {
+                kept.pop();
+                let (len, closed) = xdata_list_body(rest);
+                rest = rest.get(len + usize::from(closed)..).unwrap_or(&[]);
+                joined = true;
+                continue;
+            }
+            // The names were no list's in the run as given: keep them, away from the brace.
+            let names = kept.iter().rev().take_while(|n| is_list_name(n, name)).count();
+            held.extend(kept.drain(kept.len() - names..).map(|n| (depth, n)));
+        }
+        if open {
+            depth += 1;
+        } else {
+            // Before the brace that closes their group, or before any other group there.
+            release_held(&mut held, depth, &mut kept);
+            if is_brace(t, "}") {
+                depth = depth.saturating_sub(1);
+            }
+        }
+        kept.push(t.clone());
+        joined = false;
+    }
+    release_held(&mut held, 0, &mut kept);
+    *x = kept;
+}
+
+/// Owner handle of a record: the first 330 outside `102 {…}` groups.
+pub(crate) fn owner(tags: &[Tag]) -> Option<String> {
+    let mut in_group = false;
+    for t in tags {
+        match t.code {
+            102 => in_group = t.str().trim_start().starts_with('{'),
+            330 if !in_group => return Some(t.str()),
+            c if c >= 1000 => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The name of the list in a dimension's or leader's `ACAD` xdata that holds its overrides.
+pub(crate) const DSTYLE_LIST: &str = "DSTYLE";
+
+/// Per-dimension (and per-leader) overrides from the `ACAD` "DSTYLE" xdata: `1070 <code>`
+/// followed by the value.
+pub(crate) fn read_dstyle(
+    tags: &[Tag],
+    styles: &HashMap<String, String>,
+    blocks: &HashMap<String, String>,
+    ltypes: &HashMap<String, String>,
+) -> serde_json::Map<String, Value> {
+    read_dimvar_list(xdata_list(xdata(tags, "ACAD"), DSTYLE_LIST), styles, blocks, ltypes)
+}
+
+/// A style's [`NEWER_CODES`] variables from its `CADCRAFT` "DIMVARS" xdata.
+pub(crate) fn read_newer_dimvars(
+    tags: &[Tag],
+    styles: &HashMap<String, String>,
+    blocks: &HashMap<String, String>,
+    ltypes: &HashMap<String, String>,
+) -> serde_json::Map<String, Value> {
+    read_dimvar_list(xdata_list(xdata(tags, APP), DIMVARS_LIST), styles, blocks, ltypes)
+}
+
+/// `1070 <code>` / value pairs of dimension variables.
+fn read_dimvar_list(
+    list: &[Tag],
+    styles: &HashMap<String, String>,
+    blocks: &HashMap<String, String>,
+    ltypes: &HashMap<String, String>,
+) -> serde_json::Map<String, Value> {
+    let mut out = serde_json::Map::new();
+    let mut it = list.iter().take(MAX_XDATA_ITEMS * 2);
+    while let Some(t) = it.next() {
+        if t.code != 1070 {
+            continue;
+        }
+        let code = t.i64();
+        let Some(v) = it.next() else { break };
+        let Some((field, kind)) = i32::try_from(code).ok().and_then(dim_field) else { continue };
+        if let Some(val) = decode(kind, v, styles, blocks, ltypes).and_then(|j| canonical(field, &j)) {
+            out.insert(field.to_string(), val);
+        }
+    }
+    out
+}
+
+/// Xdata marker of the paper-space viewport (id 1) the writer adds to layouts that have none;
+/// CADCraft keeps that viewport implicit, so the reader drops it.
+pub(crate) const PAPER_VIEW: &str = "PAPERVIEW";
+
+/// True for a VIEWPORT record carrying the [`PAPER_VIEW`] marker as the first string of its CADCraft
+/// xdata, where the writer puts it. Later strings are layer names (VPFROZEN, VPCOLORS), so a layer
+/// called PAPERVIEW does not count.
+pub(crate) fn is_paper_view(tags: &[Tag]) -> bool {
+    xdata(tags, APP).iter().find(|t| t.code == 1000).is_some_and(|t| t.str().trim().eq_ignore_ascii_case(PAPER_VIEW))
+}
+
+/// Snap kinds in CADCraft's ASSOC xdata.
+fn snap_code(s: &AssocSnap) -> i64 {
+    match s {
+        AssocSnap::Start => 0,
+        AssocSnap::End => 1,
+        AssocSnap::Mid => 2,
+        AssocSnap::Center => 3,
+        AssocSnap::OnCircle { .. } => 4,
+        AssocSnap::Intersection { .. } => 5,
+        AssocSnap::Vertex { .. } => 6,
+    }
+}
+
+/// Exact associativity as CADCraft xdata groups: per link `1000 point`, `1005 object`,
+/// `1070 snap` and the snap's argument (`1040 angle`, `1005 other object`, `1071 vertex`).
+pub(crate) fn assoc_xdata(assoc: &[DimAssoc]) -> Vec<Tag> {
+    let mut v = vec![Tag::s(1000, "ASSOC"), Tag::s(1002, "{")];
+    for a in assoc {
+        v.push(Tag::s(1002, "{"));
+        v.push(Tag::s(1000, a.point.clone()));
+        v.push(Tag::s(1005, a.handle.hex()));
+        v.push(Tag::i(1070, snap_code(&a.snap)));
+        match &a.snap {
+            AssocSnap::OnCircle { angle } => v.push(Tag::f(1040, *angle)),
+            AssocSnap::Intersection { other } => v.push(Tag::s(1005, other.hex())),
+            AssocSnap::Vertex { index } => v.push(Tag::i(1071, i64::try_from(*index).unwrap_or(i64::from(i32::MAX)).min(i64::from(i32::MAX)))),
+            _ => {}
+        }
+        v.push(Tag::s(1002, "}"));
+    }
+    v.push(Tag::s(1002, "}"));
+    v
+}
+
+/// An arc-length dimension as CADCraft xdata: `1000 ARCLEN`, `1002 {`, the arc centre as an xdata
+/// point (`1010`/`1020`/`1030`), `1002 }`. The record itself stays a standard aligned dimension
+/// (DXF has no arc-length DIMENSION type), so other programs still read it.
+pub(crate) fn arclen_xdata(center: cadcraft_geom::Vec3) -> Vec<Tag> {
+    vec![Tag::s(1000, "ARCLEN"), Tag::s(1002, "{"), Tag::f(1010, center.x), Tag::f(1020, center.y), Tag::f(1030, center.z), Tag::s(1002, "}")]
+}
+
+/// Dimension marks as CADCraft xdata (`1000 MARKS`, `1002 {`, items, `1002 }`): `1000 JOGLINE`
+/// and a point; `1000 JOGGED`, the centre and the jog point; `1000 BREAK`, a point, `1040` size
+/// and `1070` auto; `1000 INSPECT`, `1070` shape, `1000` label and `1000` rate. Points are
+/// `1010/1020/1030`. The oblique angle is the standard group 52 instead.
+pub(crate) fn marks_xdata(m: &cadcraft_doc::DimMarks) -> Vec<Tag> {
+    let pt = |v: &mut Vec<Tag>, p: cadcraft_geom::Vec3| v.extend([Tag::f(1010, p.x), Tag::f(1020, p.y), Tag::f(1030, p.z)]);
+    let mut v = Vec::new();
+    if let Some(j) = m.jog_line {
+        v.push(Tag::s(1000, "JOGLINE"));
+        pt(&mut v, j);
+    }
+    if let Some(j) = &m.jogged {
+        v.push(Tag::s(1000, "JOGGED"));
+        pt(&mut v, j.center);
+        pt(&mut v, j.jog);
+    }
+    for b in m.breaks.iter().take(MAX_XDATA_ITEMS / 8) {
+        v.push(Tag::s(1000, "BREAK"));
+        pt(&mut v, b.at);
+        v.extend([Tag::f(1040, b.size), Tag::i(1070, i64::from(b.auto))]);
+    }
+    if let Some(i) = &m.inspect {
+        v.extend([Tag::s(1000, "INSPECT"), Tag::i(1070, i64::from(i.shape)), Tag::s(1000, i.label.clone()), Tag::s(1000, i.rate.clone())]);
+    }
+    if v.is_empty() {
+        return v;
+    }
+    let mut out = vec![Tag::s(1000, "MARKS"), Tag::s(1002, "{")];
+    out.extend(v);
+    out.push(Tag::s(1002, "}"));
+    out
+}
+
+/// The marks written by [`marks_xdata`] (no oblique angle); empty for other writers. Damaged
+/// items are skipped.
+pub(crate) fn read_marks(tags: &[Tag]) -> cadcraft_doc::DimMarks {
+    let list = xdata_list(xdata(tags, APP), "MARKS");
+    let list = list.get(..list.len().min(MAX_XDATA_ITEMS)).unwrap_or(&[]);
+    let mut m = cadcraft_doc::DimMarks::default();
+    let num = |i: usize, code: i32| list.get(i).filter(|t| t.code == code).map(Tag::f64).filter(|x| x.is_finite());
+    let point = |i: usize| Some(cadcraft_geom::Vec3::new(num(i, 1010)?, num(i + 1, 1020)?, num(i + 2, 1030)?));
+    let text = |i: usize| list.get(i).filter(|t| t.code == 1000).map(Tag::str);
+    for (i, t) in list.iter().enumerate() {
+        if t.code != 1000 {
+            continue;
+        }
+        match t.str().as_str() {
+            "JOGLINE" => m.jog_line = point(i + 1).or(m.jog_line),
+            "JOGGED" => {
+                if let (Some(center), Some(jog)) = (point(i + 1), point(i + 4)) {
+                    m.jogged = Some(cadcraft_doc::JoggedRadius { center, jog });
+                }
+            }
+            "BREAK" => {
+                let size = list.get(i + 4).filter(|t| t.code == 1040).map(Tag::f64).filter(|x| x.is_finite() && *x > 0.0);
+                let auto = list.get(i + 5).filter(|t| t.code == 1070).is_some_and(|t| t.i64() != 0);
+                if let (Some(at), Some(size)) = (point(i + 1), size) {
+                    m.breaks.push(cadcraft_doc::DimBreak { at, size, auto });
+                }
+            }
+            "INSPECT" => {
+                let shape = list.get(i + 1).filter(|t| t.code == 1070).and_then(|t| u8::try_from(t.i64()).ok()).filter(|s| *s <= 2);
+                if let (Some(shape), Some(label), Some(rate)) = (shape, text(i + 2), text(i + 3)) {
+                    m.inspect = Some(cadcraft_doc::Inspection { shape, label, rate });
+                }
+            }
+            _ => {}
+        }
+    }
+    m
+}
+
+/// The arc centre written by [`arclen_xdata`]; None for other dimensions and other writers.
+pub(crate) fn read_arclen(tags: &[Tag]) -> Option<cadcraft_geom::Vec3> {
+    let list = xdata_list(xdata(tags, APP), "ARCLEN");
+    let g = |c: i32| list.iter().find(|t| t.code == c).map(Tag::f64).filter(|v| v.is_finite());
+    Some(cadcraft_geom::Vec3::new(g(1010)?, g(1020)?, g(1030).unwrap_or(0.0)))
+}
+
+/// A viewport's frozen layer names as CADCraft xdata: `1000 VPFROZEN`, `1002 {`, one `1000` per layer, `1002 }`.
+pub(crate) fn frozen_xdata(layers: &[String]) -> Vec<Tag> {
+    let mut v = vec![Tag::s(1000, "VPFROZEN"), Tag::s(1002, "{")];
+    v.extend(layers.iter().map(|l| Tag::s(1000, l.clone())));
+    v.push(Tag::s(1002, "}"));
+    v
+}
+
+/// The frozen layer names written by [`frozen_xdata`]; empty for files from other writers.
+pub(crate) fn read_frozen(tags: &[Tag]) -> Vec<String> {
+    let list = xdata_list(xdata(tags, APP), "VPFROZEN");
+    list.iter().take(MAX_XDATA_ITEMS).filter(|t| t.code == 1000).map(Tag::str).collect()
+}
+
+/// A viewport's layer colour overrides as CADCraft xdata: `1000 VPCOLORS`, `1002 {`, then per override
+/// `1000 layer` and `1000 colour` (the [`Color::name`] text, which keeps true colours), `1002 }`.
+pub(crate) fn layer_colors_xdata(colors: &[(String, Color)]) -> Vec<Tag> {
+    let mut v = vec![Tag::s(1000, "VPCOLORS"), Tag::s(1002, "{")];
+    for (layer, color) in colors {
+        v.push(Tag::s(1000, layer.clone()));
+        v.push(Tag::s(1000, color.name()));
+    }
+    v.push(Tag::s(1002, "}"));
+    v
+}
+
+/// The overrides written by [`layer_colors_xdata`]; empty for files from other writers, bad pairs are skipped.
+pub(crate) fn read_layer_colors(tags: &[Tag]) -> Vec<(String, Color)> {
+    let list = xdata_list(xdata(tags, APP), "VPCOLORS");
+    let names: Vec<String> = list.iter().take(MAX_XDATA_ITEMS * 2).filter(|t| t.code == 1000).map(Tag::str).collect();
+    names.as_chunks::<2>().0.iter().filter_map(|[name, color]| Some((name.clone(), Color::parse(color)?))).collect()
+}
+
+/// A viewport's named and base UCS as CADCraft xdata: `1000 VPUCS`, `1002 {`, `1000 named`,
+/// `1000 base` (empty for none), `1002 }`. Groups 345 and 346 say the same, but the DWG bridge
+/// drops them.
+pub(crate) fn ucs_xdata(named: Option<&str>, base: Option<&str>) -> Vec<Tag> {
+    vec![Tag::s(1000, "VPUCS"), Tag::s(1002, "{"), Tag::s(1000, named.unwrap_or_default()), Tag::s(1000, base.unwrap_or_default()), Tag::s(1002, "}")]
+}
+
+/// The named and base UCS written by [`ucs_xdata`]; `(None, None)` for files from other writers.
+pub(crate) fn read_ucs_names(tags: &[Tag]) -> (Option<String>, Option<String>) {
+    let list = xdata_list(xdata(tags, APP), "VPUCS");
+    let mut names = list.iter().filter(|t| t.code == 1000).map(Tag::str).map(|s| Some(s).filter(|s| !s.trim().is_empty()));
+    (names.next().flatten(), names.next().flatten())
+}
+
+/// A copy of a viewport's unmodelled groups ([`cadcraft_doc::Viewport::extra`]) that aren't
+/// references, as CADCraft xdata: `1000 VPEXTRA`, `1002 {`, then per group `1000 code` and
+/// `1000 value`, `1002 }`. The groups themselves are in the record; the DWG bridge drops some
+/// of them (the plot style sheet, shade plot and lighting), and this copy brings them back.
+pub(crate) fn extra_xdata(extra: &[cadcraft_doc::RawTag]) -> Vec<Tag> {
+    let mut v = vec![Tag::s(1000, "VPEXTRA"), Tag::s(1002, "{")];
+    for t in extra.iter().filter(|t| !crate::dxf_raw::is_pointer(t.code)) {
+        v.push(Tag::s(1000, t.code.to_string()));
+        v.push(Tag::s(1000, t.value.clone()));
+    }
+    v.push(Tag::s(1002, "}"));
+    v
+}
+
+/// The groups written by [`extra_xdata`]; empty for files from other writers, bad pairs skipped.
+pub(crate) fn read_extra(tags: &[Tag]) -> Vec<(i32, String)> {
+    let list = xdata_list(xdata(tags, APP), "VPEXTRA");
+    let items: Vec<String> = list.iter().take(MAX_XDATA_ITEMS * 2).filter(|t| t.code == 1000).map(Tag::str).collect();
+    items.as_chunks::<2>().0.iter().filter_map(|[code, value]| Some((code.trim().parse::<i32>().ok()?, value.clone()))).collect()
+}
+
+const POINT_NAMES: [&str; 5] = ["defpt", "p13", "p14", "p15", "p16"];
+
+/// Associativity links from CADCraft xdata; malformed links are skipped.
+pub(crate) fn read_assoc(tags: &[Tag]) -> Vec<DimAssoc> {
+    let list = xdata_list(xdata(tags, APP), "ASSOC");
+    let mut out = Vec::new();
+    let mut i = 0;
+    while let Some(t) = list.get(i) {
+        if out.len() >= MAX_XDATA_ITEMS {
+            break;
+        }
+        i += 1;
+        if !(t.code == 1002 && t.str().trim() == "{") {
+            continue;
+        }
+        let end = list.get(i..).and_then(|r| r.iter().position(|x| x.code == 1002)).map(|p| i + p).unwrap_or(list.len());
+        let body = list.get(i..end).unwrap_or(&[]);
+        i = end + 1;
+        let point = body.iter().find(|x| x.code == 1000).map(Tag::str).unwrap_or_default();
+        let Some(point) = POINT_NAMES.iter().find(|p| **p == point.trim()) else { continue };
+        let handles: Vec<Handle> = body.iter().filter(|x| x.code == 1005).filter_map(|x| Handle::parse_hex(&x.str())).collect();
+        let Some(&handle) = handles.first() else { continue };
+        let Some(code) = body.iter().find(|x| x.code == 1070).map(Tag::i64) else { continue };
+        let snap = match code {
+            0 => AssocSnap::Start,
+            1 => AssocSnap::End,
+            2 => AssocSnap::Mid,
+            3 => AssocSnap::Center,
+            4 => match body.iter().find(|x| x.code == 1040).map(Tag::f64).filter(|a| a.is_finite()) {
+                Some(angle) => AssocSnap::OnCircle { angle },
+                None => continue,
+            },
+            5 => match handles.get(1) {
+                Some(&other) => AssocSnap::Intersection { other },
+                None => continue,
+            },
+            6 => match body.iter().find(|x| x.code == 1071).and_then(|x| usize::try_from(x.i64()).ok()) {
+                Some(index) => AssocSnap::Vertex { index },
+                None => continue,
+            },
+            _ => continue,
+        };
+        out.push(DimAssoc { point: point.to_string(), handle, snap });
+    }
+    out
+}
+
+/// The parametric payload stored in the `CADCRAFT_CONSTRAINTS` XRECORD.
+#[derive(Serialize, Deserialize)]
+struct Payload {
+    version: u32,
+    #[serde(default)]
+    constraints: Vec<Constraint>,
+    #[serde(default)]
+    parametric: Parametric,
+}
+
+/// JSON chunks (≤ 250 characters) for the constraint XRECORD, or `None` when the drawing has
+/// no parametric data.
+pub(crate) fn constraint_chunks(constraints: &[Constraint], parametric: &Parametric) -> Option<Vec<String>> {
+    if constraints.is_empty() && *parametric == Parametric::default() {
+        return None;
+    }
+    let json = serde_json::to_string(&Payload { version: 1, constraints: constraints.to_vec(), parametric: parametric.clone() }).ok()?;
+    Some(json_chunks(&json))
+}
+
+/// JSON text split into XRECORD strings of at most 250 characters. Backslashes are written as
+/// `\u005c` so no chunk contains a DXF `\U+` escape.
+fn json_chunks(json: &str) -> Vec<String> {
+    let mut safe = String::with_capacity(json.len());
+    let mut it = json.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\\' {
+            match it.next() {
+                Some('\\') => safe.push_str("\\u005c"),
+                Some(n) => {
+                    safe.push('\\');
+                    safe.push(n);
+                }
+                None => safe.push('\\'),
+            }
+        } else {
+            safe.push(c);
+        }
+    }
+    let chars: Vec<char> = safe.chars().collect();
+    chars.chunks(250).map(|c| c.iter().collect()).collect()
+}
+
+/// An associative array's parameters as CADCraft xdata on its block record: `1000 ARRAY`,
+/// `1002 {`, the JSON text in `1000` strings short enough for the 255-byte limit even when
+/// characters are written as `\U+XXXX` escapes, `1002 }`.
+pub(crate) fn array_xdata(p: &ArrayParams) -> Vec<Tag> {
+    let Ok(json) = serde_json::to_string(p) else { return Vec::new() };
+    let safe = json_chunks(&json).concat();
+    let mut v = vec![Tag::s(1000, "ARRAY"), Tag::s(1002, "{")];
+    let (mut cur, mut cost) = (String::new(), 0usize);
+    for c in safe.chars() {
+        let n = if c.is_ascii() { 1 } else { 7 * c.len_utf16() };
+        if cost + n > 240 {
+            v.push(Tag::s(1000, std::mem::take(&mut cur)));
+            cost = 0;
+        }
+        cur.push(c);
+        cost += n;
+    }
+    if !cur.is_empty() {
+        v.push(Tag::s(1000, cur));
+    }
+    v.push(Tag::s(1002, "}"));
+    v
+}
+
+/// The array parameters written by [`array_xdata`]; `None` for other records and for
+/// parameters that are not usable.
+pub(crate) fn read_array(tags: &[Tag]) -> Option<ArrayParams> {
+    let list = xdata_list(xdata(tags, APP), "ARRAY");
+    let mut text = String::new();
+    for t in list.iter().take(MAX_XDATA_ITEMS).filter(|t| t.code == 1000) {
+        text.push_str(&t.str());
+    }
+    let p: ArrayParams = serde_json::from_str(&text).ok()?;
+    p.is_valid().then_some(p)
+}
+
+/// The saved layer states stored in the `CADCRAFT_LAYERSTATES` XRECORD.
+#[derive(Serialize, Deserialize)]
+struct LayerStatesPayload {
+    version: u32,
+    #[serde(default)]
+    states: Vec<LayerState>,
+}
+
+/// JSON chunks for the layer states XRECORD, or `None` when the drawing has no saved layer
+/// states.
+pub(crate) fn layer_state_chunks(states: &[LayerState]) -> Option<Vec<String>> {
+    if states.is_empty() {
+        return None;
+    }
+    let json = serde_json::to_string(&LayerStatesPayload { version: 1, states: states.to_vec() }).ok()?;
+    Some(json_chunks(&json))
+}
+
+/// Parse the layer states XRECORD text; `None` when it is not a payload we understand.
+pub(crate) fn parse_layer_states(text: &str) -> Option<Vec<LayerState>> {
+    if text.len() > MAX_PAYLOAD {
+        return None;
+    }
+    let p: LayerStatesPayload = serde_json::from_str(text).ok()?;
+    if p.version != 1 || p.states.len() > MAX_LAYER_STATES {
+        return None;
+    }
+    Some(p.states)
+}
+
+/// The drawing's plot style tables stored in the `CADCRAFT_PLOTSTYLES` XRECORD.
+#[derive(Serialize, Deserialize)]
+struct PlotStylesPayload {
+    version: u32,
+    #[serde(default)]
+    tables: Vec<PlotStyleTable>,
+}
+
+/// JSON chunks for the plot style tables XRECORD, or `None` when the drawing keeps none.
+pub(crate) fn plot_style_chunks(tables: &[PlotStyleTable]) -> Option<Vec<String>> {
+    if tables.is_empty() {
+        return None;
+    }
+    let json = serde_json::to_string(&PlotStylesPayload { version: 1, tables: tables.to_vec() }).ok()?;
+    Some(json_chunks(&json))
+}
+
+/// Parse the plot style tables XRECORD text (tables sanitized); `None` when it is not a
+/// payload we understand.
+pub(crate) fn parse_plot_styles(text: &str) -> Option<Vec<PlotStyleTable>> {
+    if text.len() > MAX_PAYLOAD {
+        return None;
+    }
+    let p: PlotStylesPayload = serde_json::from_str(text).ok()?;
+    if p.version != 1 || p.tables.len() > MAX_PLOT_STYLE_TABLES {
+        return None;
+    }
+    Some(p.tables.into_iter().map(PlotStyleTable::sanitized).filter(|t| !t.name.is_empty()).collect())
+}
+
+/// Annotative scaling stored in the `CADCRAFT_ANNOTATION` XRECORD: the current annotation scale
+/// (CANNOSCALE), ANNOALLVISIBLE, the annotative blocks and the scales each annotative object
+/// supports, by handle. The DXF Reference doesn't document how objects refer to their scales,
+/// so this is CADCraft's own record; the scale list itself is the standard `ACAD_SCALELIST`.
+#[derive(Default, Serialize, Deserialize)]
+pub(crate) struct AnnoPayload {
+    version: u32,
+    #[serde(default)]
+    cannoscale: Option<String>,
+    #[serde(default)]
+    annoallvisible: Option<i64>,
+    #[serde(default)]
+    blocks: Vec<String>,
+    #[serde(default)]
+    objects: Vec<AnnoObject>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct AnnoObject {
+    handle: String,
+    scales: Vec<cadcraft_doc::AnnoScale>,
+    /// Where the object sits at a scale when it was moved there alone (see `Common::anno_moves`):
+    /// a format without annotation scale contexts (or a DWG, whose bridge doesn't convert them
+    /// yet) keeps them here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    moves: Vec<cadcraft_doc::AnnoMove>,
+}
+
+/// Most annotative objects read from one file.
+const MAX_ANNO_OBJECTS: usize = 1_000_000;
+
+/// JSON chunks for the annotative scaling XRECORD, or `None` when nothing differs from a new
+/// drawing (1:1, ANNOALLVISIBLE 1, no annotative objects or blocks). With `contexts` the objects
+/// written with AutoCAD's annotation scale contexts (`dxf_anno`) are left to them.
+pub(crate) fn anno_chunks(d: &cadcraft_doc::Drawing, contexts: bool) -> Option<Vec<String>> {
+    let cannoscale = d.header.str("CANNOSCALE", "1:1");
+    let annoallvisible = d.header.i64("ANNOALLVISIBLE", 1);
+    let blocks: Vec<String> = d.blocks.values().filter(|b| b.annotative).map(|b| b.name.clone()).collect();
+    let objects: Vec<AnnoObject> = d
+        .model
+        .iter()
+        .chain(d.layouts.iter().flat_map(|l| l.entities.iter()))
+        .filter(|e| cadcraft_doc::is_annotative(e) && !(contexts && crate::dxf_anno::has_contexts(e)))
+        .map(|e| AnnoObject { handle: e.handle.hex(), scales: e.common.anno_scales.clone(), moves: e.common.anno_moves.clone() })
+        .collect();
+    if cannoscale == "1:1" && annoallvisible == 1 && blocks.is_empty() && objects.is_empty() {
+        return None;
+    }
+    let p = AnnoPayload { version: 1, cannoscale: Some(cannoscale), annoallvisible: Some(annoallvisible), blocks, objects };
+    Some(json_chunks(&serde_json::to_string(&p).ok()?))
+}
+
+/// Parse the annotative scaling XRECORD text; `None` when it is not a payload we understand.
+pub(crate) fn parse_anno(text: &str) -> Option<AnnoPayload> {
+    if text.len() > MAX_PAYLOAD {
+        return None;
+    }
+    let p: AnnoPayload = serde_json::from_str(text).ok()?;
+    (p.version == 1 && p.objects.len() <= MAX_ANNO_OBJECTS && p.blocks.len() <= MAX_ANNO_OBJECTS).then_some(p)
+}
+
+/// Apply a parsed annotative scaling record: variables, annotative blocks and each object's
+/// scales (invalid scales and objects that can't be annotative are skipped).
+pub(crate) fn apply_anno(d: &mut cadcraft_doc::Drawing, p: AnnoPayload) {
+    if let Some(c) = p.cannoscale.filter(|c| !c.trim().is_empty() && c.len() <= 255) {
+        d.header.set_str("CANNOSCALE", &c);
+    }
+    if let Some(v) = p.annoallvisible {
+        d.header.set_i64("ANNOALLVISIBLE", i64::from(v != 0));
+    }
+    // Block names compare case-insensitively; one map keeps a long hostile list linear.
+    let by_upper: std::collections::HashMap<String, String> = d.blocks.keys().map(|k| (k.to_ascii_uppercase(), k.clone())).collect();
+    for name in &p.blocks {
+        let key = by_upper.get(&name.to_ascii_uppercase()).cloned();
+        if let Some(b) = key.and_then(|k| d.blocks.get_mut(&k)) {
+            std::sync::Arc::make_mut(b).annotative = true;
+        }
+    }
+    // Which layout holds each paper space object, found once: `modify_entity` searches every
+    // layout for a handle model space lacks, which a long list of missing handles made quadratic.
+    let mut in_layout: std::collections::HashMap<Handle, usize> = Default::default();
+    if !p.objects.is_empty() {
+        // First layout wins, as `modify_entity` did.
+        for (i, l) in d.layouts.iter().enumerate() {
+            for h in l.entities.handles() {
+                in_layout.entry(h).or_insert(i);
+            }
+        }
+    }
+    for o in p.objects {
+        let Some(h) = Handle::parse_hex(&o.handle) else { continue };
+        let store = if d.model.contains(h) {
+            &mut d.model
+        } else if let Some(l) = in_layout.get(&h).and_then(|&i| d.layouts.get_mut(i)) {
+            &mut l.entities
+        } else {
+            continue;
+        };
+        let mut scales: Vec<cadcraft_doc::AnnoScale> = Vec::new();
+        for s in o.scales.into_iter().filter(|s| s.is_valid() && !s.name.trim().is_empty()) {
+            if scales.len() < cadcraft_doc::MAX_SCALES && !scales.iter().any(|x| x.name.eq_ignore_ascii_case(&s.name)) {
+                scales.push(s);
+            }
+        }
+        // Each move once, for a scale the object keeps, by a finite offset.
+        let mut moves: Vec<cadcraft_doc::AnnoMove> = Vec::new();
+        for m in o.moves.into_iter().take(cadcraft_doc::MAX_SCALES) {
+            let known = scales.iter().any(|s| s.name.eq_ignore_ascii_case(&m.scale));
+            if known && m.by.is_finite() && !moves.iter().any(|x| x.scale.eq_ignore_ascii_case(&m.scale)) {
+                moves.push(m);
+            }
+        }
+        store.modify(h, |e| {
+            if cadcraft_doc::can_be_annotative(&e.kind) {
+                e.common.anno_scales = scales;
+                e.common.anno_moves = moves;
+            }
+        });
+    }
+}
+
+/// A SCALE object (DXF Reference, OBJECTS section): name (300), paper units (140), drawing
+/// units (141); `None` when unusable.
+pub(crate) fn read_scale(tags: &[Tag]) -> Option<cadcraft_doc::AnnoScale> {
+    let name = tags.iter().find(|t| t.code == 300).map(Tag::str)?;
+    let num = |c: i32| tags.iter().find(|t| t.code == c).map(Tag::f64);
+    let s = cadcraft_doc::AnnoScale::new(name.trim(), num(140)?, num(141)?);
+    (s.is_valid() && !s.name.is_empty() && s.name.len() <= 255).then_some(s)
+}
+
+/// Parse the constraint XRECORD text; `None` when it is not a payload we understand.
+pub(crate) fn parse_constraints(text: &str) -> Option<(Vec<Constraint>, Parametric)> {
+    if text.len() > MAX_PAYLOAD {
+        return None;
+    }
+    let p: Payload = serde_json::from_str(text).ok()?;
+    if p.version != 1 || p.constraints.len() > MAX_CONSTRAINTS {
+        return None;
+    }
+    Some((p.constraints, p.parametric))
+}
+
+/// A view centre as a file stores it (VIEWPORT and VPORT group 12, VIEW group 10), as the
+/// drawing point at the middle of the view. The stored centre is in display coordinates: their
+/// origin is the view's `target` (VIEWPORT and VPORT group 17, VIEW group 12) and their axes are
+/// turned by the view's `twist` (radians). Turning back keeps a twisted view on its part of the
+/// drawing however far that is from the origin; a non-finite result keeps the stored centre.
+pub(crate) fn dcs_center_to_model(c: cadcraft_geom::Vec2, twist: f64, target: cadcraft_geom::Vec2) -> cadcraft_geom::Vec2 {
+    let m = c.rotate(-twist) + if target.is_finite() { target } else { cadcraft_geom::Vec2::ZERO };
+    if m.is_finite() { m } else { c }
+}
+
+/// The display-coordinate view centre a file stores for the drawing point `m` at the middle of
+/// a view with `twist`, its target at the origin (the inverse of [`dcs_center_to_model`]).
+pub(crate) fn model_center_to_dcs(m: cadcraft_geom::Vec2, twist: f64) -> cadcraft_geom::Vec2 {
+    let c = m.rotate(twist);
+    if c.is_finite() { c } else { m }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_dimvar_has_a_code() {
+        for (_, field) in cadcraft_doc::DIMVARS {
+            assert!(dim_code(field).is_some(), "{field} has no DXF group code");
+        }
+    }
+
+    #[test]
+    fn arrow_names() {
+        assert_eq!(arrow_block_name("_DOT").map(|x| x.0).as_deref(), Some("_DOT"));
+        assert_eq!(arrow_block_name("Architectural tick").map(|x| x.0).as_deref(), Some("_ArchTick"));
+        assert!(arrow_block_name("").is_none());
+        assert!(arrow_block_name("nonsense").is_none());
+        assert!(is_standard_arrow("_dot"));
+    }
+
+    /// A named UCS with very short axes is matched by its own axes only, not by the same short
+    /// axes turned another way; unit axes still match to rounding.
+    #[test]
+    fn named_frame_axes_match_relative_to_their_length() {
+        use cadcraft_geom::Vec3;
+        let ucs = |x: Vec3, y: Vec3| cadcraft_doc::Ucs { name: "A".into(), origin: Vec3::ZERO, x_axis: x, y_axis: y };
+        let tiny = ucs(Vec3::new(1e-10, 0.0, 0.0), Vec3::new(0.0, 1e-10, 0.0));
+        assert!(is_named_frame(&tiny, Vec3::ZERO, tiny.x_axis, tiny.y_axis));
+        assert!(!is_named_frame(&tiny, Vec3::ZERO, Vec3::new(0.0, 1e-10, 0.0), Vec3::new(-1e-10, 0.0, 0.0)));
+        let unit = ucs(Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        assert!(is_named_frame(&unit, Vec3::ZERO, Vec3::new(1.0, 1e-12, 0.0), Vec3::new(-1e-12, 1.0, 0.0)));
+        assert!(!is_named_frame(&unit, Vec3::ZERO, Vec3::new(0.0, 1.0, 0.0), Vec3::new(-1.0, 0.0, 0.0)));
+    }
+
+    /// An xdata run from (code, value) pairs.
+    fn run(list: &[(i32, &str)]) -> Vec<Tag> {
+        list.iter().map(|(code, value)| Tag::s(*code, *value)).collect()
+    }
+
+    /// `x` without its DSTYLE lists.
+    fn without_dstyle(mut x: Vec<Tag>) -> Vec<Tag> {
+        remove_xdata_lists(&mut x, DSTYLE_LIST);
+        x
+    }
+
+    /// Whether a run still holds a list [`xdata_list`] would read: a DSTYLE name group followed
+    /// by an opening brace.
+    fn has_dstyle_list(x: &[Tag]) -> bool {
+        x.windows(2).any(|w| matches!(w, [a, b] if a.code == 1000 && a.str() == DSTYLE_LIST && b.code == 1002 && b.str() == "{"))
+    }
+
+    /// A string that only has a list's name starts no list: the list after it is still read,
+    /// and removing the lists takes that list and leaves the string.
+    #[test]
+    fn a_loose_name_string_does_not_hide_the_list_after_it() {
+        let list = [(1000, "DSTYLE"), (1002, "{"), (1070, "41"), (1040, "1.5"), (1002, "}")];
+        for before in [vec![(1000, "DSTYLE"), (1070, "7")], vec![(1000, "DSTYLE")]] {
+            let mut x = run(&before);
+            x.extend(run(&list));
+            x.push(Tag::s(1000, "TAIL"));
+            assert_eq!(xdata_list(&x, DSTYLE_LIST), run(&[(1070, "41"), (1040, "1.5")]), "{before:?}");
+            let mut want = run(&before);
+            want.push(Tag::s(1000, "TAIL"));
+            assert_eq!(without_dstyle(x), want, "{before:?}");
+        }
+        // A name string with no list anywhere is no list and stays.
+        let loose = run(&[(1000, "DSTYLE"), (1070, "7")]);
+        assert!(xdata_list(&loose, DSTYLE_LIST).is_empty());
+        assert_eq!(without_dstyle(loose.clone()), loose);
+    }
+
+    /// Removing takes each list whole: its nested braces with it, and a list left open to the
+    /// end of the run.
+    #[test]
+    fn removing_lists_takes_nested_braces_and_an_unclosed_list() {
+        let nested = [(1000, "DSTYLE"), (1002, "{"), (1002, "{"), (1070, "1"), (1002, "}"), (1070, "2")];
+        let mut closed = run(&[(1000, "A")]);
+        closed.extend(run(&nested));
+        closed.extend(run(&[(1002, "}"), (1000, "B")]));
+        assert_eq!(xdata_list(&closed, DSTYLE_LIST), run(&nested[2..]));
+        assert_eq!(without_dstyle(closed), run(&[(1000, "A"), (1000, "B")]));
+        let mut open = run(&[(1000, "A")]);
+        open.extend(run(&nested));
+        assert_eq!(xdata_list(&open, DSTYLE_LIST), run(&nested[2..]));
+        assert_eq!(without_dstyle(open), run(&[(1000, "A")]));
+    }
+
+    /// The groups of `x`, each with how many braces are open around it, in a fixed order: for
+    /// comparing what two runs hold and how deep, whatever their order.
+    fn sorted(x: &[Tag]) -> Vec<(i32, String, usize)> {
+        let mut depth = 0usize;
+        let mut out = Vec::with_capacity(x.len());
+        for t in x {
+            if t.code == 1002 && t.str() == "}" {
+                depth = depth.saturating_sub(1);
+            }
+            out.push((t.code, t.str(), depth));
+            if t.code == 1002 && t.str() == "{" {
+                depth += 1;
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// Removing takes the lists of the run as given and nothing else. Where a removed list stood
+    /// between a name string and an opening brace, the groups in those braces are no list's and
+    /// stay; every group kept is as deep in braces as it was; what is left still holds no list,
+    /// and removing again changes nothing (a file written from it reads the same).
+    #[test]
+    fn removing_lists_keeps_the_groups_that_become_adjacent() {
+        let list = [(1000, "DSTYLE"), (1002, "{"), (1070, "41"), (1040, "1.5"), (1002, "}")];
+        let group = [(1002, "{"), (1000, "KEEP"), (1002, "}")];
+        let loose = (1000, "DSTYLE");
+        let (open, close) = ((1002, "{"), (1002, "}"));
+        // Each case: the run, and how many groups its lists take.
+        let cases: Vec<(Vec<(i32, &str)>, usize)> = vec![
+            // One loose name string before the list, an unnamed group after it.
+            ([&[loose][..], &list, &group, &[(1000, "B")]].concat(), list.len()),
+            // Two loose strings, in lower case too (names are read in any case).
+            ([&[(1000, "dstyle"), loose][..], &list, &group].concat(), list.len()),
+            // Two lists, one after the other, between the string and the group.
+            ([&[(1000, "A"), loose][..], &list, &list, &group, &group].concat(), 2 * list.len()),
+            // A list after the group as well: the string must not land in front of it.
+            ([&[loose][..], &list, &group, &list, &group].concat(), 2 * list.len()),
+            // The string right before a group in the run as given is that list's name.
+            ([&[(1000, "A")][..], &[loose], &group, &list, &group].concat(), 1 + group.len() + list.len()),
+            // All of it inside an outer group: the string must stay inside that group.
+            ([&[open, loose][..], &list, &group, &[close, (1000, "B")]].concat(), list.len()),
+            // Two deep, with a second group after the first and one more string outside.
+            ([&[open, open, loose][..], &list, &group, &group, &[close, close, loose]].concat(), list.len()),
+            // Strings held at three depths at once, each released inside its own group.
+            ([&[loose, loose, open, close, open].repeat(3)[..], &group, &[(1000, "B"), close, close, close]].concat(), 9),
+            // An outer group that is never closed.
+            ([&[open, (1000, "A"), loose][..], &list, &list, &group].concat(), 2 * list.len()),
+        ];
+        for (case, removed) in cases {
+            let x = run(&case);
+            let left = without_dstyle(x.clone());
+            assert!(!has_dstyle_list(&left) && xdata_list(&left, DSTYLE_LIST).is_empty(), "{case:?}: {left:?}");
+            assert_eq!(left.len(), x.len() - removed, "{case:?}: only the lists' groups went: {left:?}");
+            assert!(left.windows(3).any(|w| w == run(&group)), "{case:?}: the unnamed group is whole: {left:?}");
+            let mut before = sorted(&x);
+            for g in sorted(&left) {
+                let at = before.iter().position(|b| *b == g);
+                assert!(at.is_some(), "{case:?}: {g:?} is new, or not as deep in braces as it was: {left:?}");
+                before.remove(at.unwrap_or_default());
+            }
+            assert_eq!(without_dstyle(left.clone()), left, "{case:?}: removing again changes nothing");
+        }
+        // The first case, group by group: the loose string is behind the braces it stood before.
+        let left = without_dstyle(run(&[&[loose][..], &list, &group, &[(1000, "B")]].concat()));
+        assert_eq!(left, run(&[(1002, "{"), (1000, "KEEP"), (1002, "}"), (1000, "DSTYLE"), (1000, "B")]));
+        // Inside an outer group it stays inside it, before the brace that closes that group.
+        let left = without_dstyle(run(&[&[open, loose][..], &list, &group, &[close, (1000, "B")]].concat()));
+        assert_eq!(left, run(&[open, open, (1000, "KEEP"), close, loose, close, (1000, "B")]));
+    }
+
+    /// Many lists one after another are all removed and the groups around and between them stay
+    /// in order (one pass over the run: the count here is far past what one object may hold).
+    #[test]
+    fn many_consecutive_lists_are_removed() {
+        const LISTS: usize = 60_000;
+        let mut x = run(&[(1000, "HEAD")]);
+        for i in 0..LISTS {
+            x.extend(run(&[(1000, "DSTYLE"), (1002, "{"), (1070, "41"), (1002, "}")]));
+            if i % 20_000 == 0 {
+                x.push(Tag::s(1070, i.to_string()));
+            }
+        }
+        x.push(Tag::s(1000, "TAIL"));
+        assert_eq!(without_dstyle(x), run(&[(1000, "HEAD"), (1070, "0"), (1070, "20000"), (1070, "40000"), (1000, "TAIL")]));
+    }
+
+    /// The canonical value of a dimension variable is the same whether it is worked out, taken as
+    /// it is (a real field), or remembered: for every field, numbers of every kind (negative,
+    /// zero, whole, huge, out of range) and text, twice over.
+    #[test]
+    fn canonical_matches_working_it_out() {
+        let defaults = serde_json::to_value(DimStyle::default()).unwrap();
+        let fields: Vec<&'static str> = defaults.as_object().unwrap().keys().filter_map(|k| DimStyle::field_name(k)).collect();
+        assert!(fields.iter().any(|f| real_field(f)) && fields.iter().any(|f| !real_field(f)));
+        let values = [
+            serde_json::json!(0),
+            serde_json::json!(1),
+            serde_json::json!(-1),
+            serde_json::json!(2.5),
+            serde_json::json!(-0.25),
+            serde_json::json!(999.9999999999856),
+            serde_json::json!(256),
+            serde_json::json!(1e300),
+            serde_json::json!(u64::MAX),
+            serde_json::json!("3.5"),
+            serde_json::json!("abc"),
+            serde_json::json!(true),
+            Value::Null,
+        ];
+        for _ in 0..2 {
+            for field in &fields {
+                for v in &values {
+                    assert_eq!(canonical(field, v), canonical_uncached(field, v), "{field} = {v}");
+                }
+            }
+        }
+    }
+}
